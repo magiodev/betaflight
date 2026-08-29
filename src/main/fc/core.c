@@ -63,6 +63,9 @@
 #include "flight/gps_rescue.h"
 #include "flight/alt_hold.h"
 #include "flight/pos_hold.h"
+#ifdef USE_FOLLOW_ME
+#include "flight/follow_me_runtime.h"
+#endif
 
 #if ENABLE_FLIGHT_PLAN && !defined(USE_WING)
 #include "flight/flight_plan_capture.h"
@@ -1161,6 +1164,32 @@ void processRxModes(timeUs_t currentTimeUs)
     }
 #endif
 
+#ifdef USE_FOLLOW_ME
+    // EXPERIMENTAL GPS Follow-Me. The state machine (follow_me_runtime.c)
+    // owns target validity/safety; while ACTIVE, Follow-Me drives the shared
+    // positionNav primitive. Like AUTOPILOT_MODE, it enables POS_HOLD +
+    // ALT_HOLD below so positionControl() flies it — inheriting the nav
+    // pipeline, stick-override blending and OSD warnings rather than
+    // duplicating them. GPS Rescue and AUTOPILOT missions outrank it.
+    const bool followMeActive = followMeGetState() == FOLLOW_STATE_ACTIVE
+        && ARMING_FLAG(ARMED)
+        && !FLIGHT_MODE(GPS_RESCUE_MODE)
+        && !FLIGHT_MODE(AUTOPILOT_MODE)
+        && !failsafeIsActive()
+        && sensors(SENSOR_ACC);
+
+    if (followMeActive) {
+        if (!FLIGHT_MODE(FOLLOW_ME_MODE)) {
+            ENABLE_FLIGHT_MODE(FOLLOW_ME_MODE);
+        }
+    } else {
+        if (FLIGHT_MODE(FOLLOW_ME_MODE)) {
+            DISABLE_FLIGHT_MODE(FOLLOW_ME_MODE);
+        }
+    }
+    followMeRun(currentTimeUs);
+#endif
+
 #ifdef USE_OSD_NAV_MAP
     // record the flown trail for the OSD minimap; internally rate-limited and
     // needs only the GPS solution, home and the ARMED state
@@ -1173,8 +1202,9 @@ void processRxModes(timeUs_t currentTimeUs)
         // and not in GPS_RESCUE_MODE, to give it priority over Altitude Hold
         && !FLIGHT_MODE(GPS_RESCUE_MODE)
         // and either the alt_hold switch is activated, or are in failsafe landing mode,
-        // or an autopilot mission needs altitude control, or a switch-rescue fallback descent
-        && (IS_RC_MODE_ACTIVE(BOXALTHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE) || flightPlanNavIsRescueDescentActive())
+        // or an autopilot mission needs altitude control, or a switch-rescue fallback descent,
+        // or Follow-Me navigation needs altitude control
+        && (IS_RC_MODE_ACTIVE(BOXALTHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE) || flightPlanNavIsRescueDescentActive() || FLIGHT_MODE(FOLLOW_ME_MODE))
         // and we have Acc for self-levelling
         && sensors(SENSOR_ACC)
         // and we have altitude data
@@ -1195,8 +1225,9 @@ void processRxModes(timeUs_t currentTimeUs)
         // and not in GPS_RESCUE_MODE, to give it priority over Position Hold
         && !FLIGHT_MODE(GPS_RESCUE_MODE)
         // and either the pos_hold switch is activated, or are in failsafe landing mode,
-        // or an autopilot mission needs the position controller
-        && (IS_RC_MODE_ACTIVE(BOXPOSHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE))
+        // or an autopilot mission needs the position controller,
+        // or Follow-Me navigation needs the position controller
+        && (IS_RC_MODE_ACTIVE(BOXPOSHOLD) || failsafeIsActive() || FLIGHT_MODE(AUTOPILOT_MODE) || FLIGHT_MODE(FOLLOW_ME_MODE))
         // and we have Acc for self-levelling
         && sensors(SENSOR_ACC)
         // but not until throttle is raised

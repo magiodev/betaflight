@@ -37,6 +37,9 @@
 #define MSP2_CLI_SETTING                    0x3010
 #define MSP2_CLI_SETTING_INFO               0x3011
 #define MSP2_CLI_COMMAND                    0x3012
+// EXPERIMENTAL Follow-Me target transport (magiodev fork)
+#define MSP2_SET_FOLLOW_TARGET              0x3100
+#define MSP2_FOLLOW_TARGET_STATE            0x3101
 
 // MSP2_CLI_COMMAND response flags (byte following the u16 total-length header)
 #define MSP2_CLI_COMMAND_FLAG_TRUNCATED     (1 << 0) // output exceeded the pageable buffer

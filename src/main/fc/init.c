@@ -108,6 +108,9 @@
 #include "flight/pid_init.h"
 #include "flight/position.h"
 #include "flight/pos_hold.h"
+#ifdef USE_FOLLOW_ME
+#include "flight/follow_me_runtime.h"
+#endif
 #include "flight/servos.h"
 
 #include "io/asyncfatfs/asyncfatfs.h"
@@ -874,6 +877,9 @@ void initPhase3(void)
     autopilotInit();
 #if ENABLE_FLIGHT_PLAN && !defined(USE_WING)
     flightPlanNavInit();
+#endif
+#ifdef USE_FOLLOW_ME
+    followMeInit();
 #endif
 
 #if defined(USE_VTX_COMMON) || defined(USE_VTX_CONTROL)
