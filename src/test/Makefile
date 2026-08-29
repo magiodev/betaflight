@@ -635,6 +635,14 @@ position_nav_unittest_SRC := \
 		$(USER_DIR)/common/maths.c \
 		$(USER_DIR)/common/vector.c
 
+follow_me_unittest_SRC := \
+		$(USER_DIR)/flight/follow_me.c \
+		$(USER_DIR)/common/maths.c \
+		$(USER_DIR)/common/vector.c
+
+follow_me_unittest_DEFINES := \
+		USE_GPS=
+
 flight_plan_nav_unittest_SRC := \
 		$(USER_DIR)/flight/flight_plan_nav.c \
 		$(USER_DIR)/pg/autopilot.c \
