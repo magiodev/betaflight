@@ -2227,6 +2227,9 @@ case MSP_NAME:
         {
             const followMeDiagnostics_t *d = followMeGetDiagnostics();
             sbufWriteU8(dst, (uint8_t)d->state);
+            sbufWriteU8(dst, (uint8_t)d->availability);
+            sbufWriteU8(dst, (uint8_t)d->confidence);          // percent
+            sbufWriteU8(dst, d->posUncertaintyDm);             // modelled uncertainty, dm
             sbufWriteU32(dst, d->targetSeq);
             sbufWriteU32(dst, d->dropCount);
             sbufWriteU32(dst, d->targetAgeMs);
@@ -3940,29 +3943,35 @@ RAM_CODE static mspResult_e mspProcessInCommand(mspDescriptor_t srcDesc, int16_t
 
 #ifdef USE_FOLLOW_ME
     case MSP2_SET_FOLLOW_TARGET:
-        // EXPERIMENTAL: moving-target state injection.
+        // EXPERIMENTAL: moving-target observation injection.
         // Payload (little-endian): u8 valid, i32 lat, i32 lon, i16 altCm,
         // i16 velE cm/s, i16 velN cm/s, i16 velU cm/s, u8 velValid,
-        // u16 headingDeciDeg, u8 headingValid
+        // u16 headingDeciDeg, u8 headingValid, u16 hAccDm, u32 seq
         {
             const unsigned expectedSize =
-                sizeof(uint8_t) + 2 * sizeof(int32_t) + 4 * sizeof(int16_t) + 2 * sizeof(uint8_t) + sizeof(uint16_t);
+                sizeof(uint8_t) + 2 * sizeof(int32_t) + 6 * sizeof(int16_t) +
+                2 * sizeof(uint8_t) + sizeof(uint32_t);
             if (sbufBytesRemaining(src) < (int)expectedSize) {
                 return MSP_RESULT_ERROR;
             }
-            followTargetInput_t in;
-            memset(&in, 0, sizeof(in));
-            in.valid = sbufReadU8(src) != 0;
-            in.llh.lat = (int32_t)sbufReadU32(src);
-            in.llh.lon = (int32_t)sbufReadU32(src);
-            in.llh.altCm = (int16_t)sbufReadU16(src);
-            in.velocityNEU[0] = (float)(int16_t)sbufReadU16(src) * 0.01f;  // E, cm/s -> m/s
-            in.velocityNEU[1] = (float)(int16_t)sbufReadU16(src) * 0.01f;  // N
-            in.velocityNEU[2] = (float)(int16_t)sbufReadU16(src) * 0.01f;  // U
-            in.velValid = sbufReadU8(src) != 0;
-            in.headingDeciDeg = (int16_t)sbufReadU16(src);
-            in.headingValid = sbufReadU8(src) != 0;
-            followMeSetTarget(&in, micros());
+            followObservation_t obs;
+            memset(&obs, 0, sizeof(obs));
+            const bool valid = sbufReadU8(src) != 0;
+            obs.explicitInvalid = !valid;
+            obs.source = valid ? FOLLOW_SOURCE_GNSS_ABSOLUTE : FOLLOW_SOURCE_NONE;
+            obs.llh.lat = (int32_t)sbufReadU32(src);
+            obs.llh.lon = (int32_t)sbufReadU32(src);
+            obs.llh.altCm = (int16_t)sbufReadU16(src);
+            obs.velocityEnuMps.x = (float)(int16_t)sbufReadU16(src) * 0.01f;  // E, cm/s -> m/s
+            obs.velocityEnuMps.y = (float)(int16_t)sbufReadU16(src) * 0.01f;  // N
+            obs.velocityEnuMps.z = (float)(int16_t)sbufReadU16(src) * 0.01f;  // U
+            obs.velocityAvailable = sbufReadU8(src) != 0;
+            obs.headingDeciDeg = (int16_t)sbufReadU16(src);
+            obs.headingAvailable = sbufReadU8(src) != 0;
+            obs.hAccM = (float)sbufReadU16(src) * 0.1f;   // dm -> m (0 = unknown)
+            obs.seq = sbufReadU32(src);
+            obs.absoluteAvailable = valid;
+            followMeSetObservation(&obs, micros());
         }
         break;
 #endif

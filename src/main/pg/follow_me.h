@@ -29,17 +29,29 @@
 #include "pg/pg.h"
 
 typedef struct followMeConfig_s {
-    uint16_t distanceDm;        // follow offset distance, decimetres (1 = 0.1 m) behind/around the target
-    int16_t angleDd;            // relative offset angle, decidegrees: 0 = behind target, +90 = target's left, 180 = ahead, -90 = right
+    // --- follow geometry ----------------------------------------------------
+    uint16_t distanceDm;        // follow offset distance, decimetres (1 = 0.1 m)
+    int16_t angleDd;            // relative offset angle, decidegrees: 0 = behind, +90 = left, 180 = ahead, -90 = right
     int16_t altitudeOffsetDm;   // drone altitude above target, decimetres (positive = higher)
+    uint16_t minDistanceDm;     // minimum follow distance, decimetres — sensor-safety floor vs GNSS relative error
+    // --- limits ---------------------------------------------------------------
     uint16_t maxSpeedCms;       // hard horizontal speed cap, cm/s
-    uint16_t targetTimeoutMs;   // target packet age past which Follow-Me declares TARGET_LOST
-    uint16_t jumpLimitM;        // teleport rejection radius between consecutive target packets, metres (0 disables)
-    uint16_t maxDistanceM;      // guardrail: if drone-target distance exceeds this, refuse/exit follow, metres (0 disables)
-    uint16_t predHorizonDd;     // velocity-prediction lookahead, deciseconds (0 disables prediction)
+    uint16_t maxDistanceM;      // separation guardrail: exit follow beyond this, metres (0 disables)
+    // --- target validation (estimator gates) ---------------------------------
+    uint16_t targetTimeoutMs;   // soft timeout: fresh -> STALE, cm/s*0 unused; ms
+    uint16_t hardTimeoutMs;     // -> LOST (confidence 0, re-acquire required)
+    uint16_t jumpLimitM;        // absolute single-packet position-jump reject, metres (0 disables)
+    uint16_t maxImpliedSpeedCms; // implied velocity between packets above which rejected, cm/s
+    uint16_t maxImpliedAccCms2;  // implied acceleration reject, cm/s^2 (0 disables)
+    uint16_t velConsistencyCms;  // reported-vs-implied velocity disagreement degrade threshold, cm/s (0 disables)
+    uint16_t maxRelRangeM;       // relative-provider range cap, metres (0 disables relative obs)
+    uint8_t minConfidencePct;    // minimum target confidence (%) required to engage/stay ACTIVE
+    uint8_t minSats;             // minimum drone GPS satellites for activation
+    uint8_t headinglessUseYaw;   // 1: target heading unknown -> rotate offset by drone yaw instead of north-referenced
+    // --- prediction -----------------------------------------------------------
+    uint16_t predHorizonDd;     // velocity-prediction lookahead, deciseconds (0 disables, Level 1)
     uint16_t predMaxLeadDm;     // cap on predicted horizontal lead, decimetres (0 uncapped)
-    uint8_t minSats;            // minimum satellites for activation (independent of GPS rescue's value)
-    uint8_t headinglessUseYaw;  // 1: when target heading unknown, rotate offset by drone yaw instead of holding north-referenced offset
+    uint16_t predAgeScalePct;   // Level 4: horizon += obsAge * pct/100 (latency compensation, 0 disables)
 } followMeConfig_t;
 
 PG_DECLARE(followMeConfig_t, followMeConfig);

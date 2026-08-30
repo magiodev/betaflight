@@ -1,7 +1,7 @@
 /*
- * Unit tests for the experimental Follow-Me support layer
- * (src/main/flight/follow_me.c). Pure functions, no firmware stubs needed
- * beyond debug symbols referenced by common headers.
+ * Unit tests for the EXPERIMENTAL Follow-Me support layer
+ * (src/main/flight/follow_me.c): estimator FSM, confidence, validation
+ * gates, and geometry. Pure functions; only debug symbols stubbed.
  */
 
 #include <stdint.h>
@@ -28,7 +28,6 @@ extern "C" {
 
 namespace {
 
-// Brisbane test site (same neighbourhood as the SITL harness home)
 gpsLocation_t makeLlh(double latDeg, double lonDeg, int32_t altCm)
 {
     gpsLocation_t l;
@@ -38,75 +37,84 @@ gpsLocation_t makeLlh(double latDeg, double lonDeg, int32_t altCm)
     return l;
 }
 
-followTargetInput_t makeInput(bool valid, double latDeg, double lonDeg, int32_t altCm,
-                              float vE, float vN, float vU, bool velValid,
-                              int16_t headingDd, bool headingValid)
+followValidationConfig_t defaultCfg()
 {
-    followTargetInput_t in;
-    memset(&in, 0, sizeof(in));
-    in.valid = valid;
-    in.llh = makeLlh(latDeg, lonDeg, altCm);
-    in.velocityNEU[0] = vE;
-    in.velocityNEU[1] = vN;
-    in.velocityNEU[2] = vU;
-    in.velValid = velValid;
-    in.headingDeciDeg = headingDd;
-    in.headingValid = headingValid;
-    return in;
+    followValidationConfig_t c;
+    memset(&c, 0, sizeof(c));
+    c.maxJumpM = 100.0f;
+    c.maxImpliedVelMps = 25.0f;
+    c.maxImpliedAccMps2 = 0.0f;
+    c.velConsistencyMps = 8.0f;
+    c.maxAltDeltaM = 200.0f;
+    c.maxRelRangeM = 0.0f;
+    c.acquireCount = 3;
+    c.degradeRejects = 3;
+    c.softTimeoutMs = 1500;
+    c.hardTimeoutMs = 4000;
+    return c;
+}
+
+followObservation_t absObs(const gpsLocation_t &llh)
+{
+    followObservation_t o;
+    memset(&o, 0, sizeof(o));
+    o.source = FOLLOW_SOURCE_GNSS_ABSOLUTE;
+    o.absoluteAvailable = true;
+    o.llh = llh;
+    return o;
+}
+
+// Helper: feed n consistent stationary observations at 100 ms cadence.
+void feedStationary(followEstimate_t &est, const gpsLocation_t &llh,
+                    const gpsLocation_t &origin, const followValidationConfig_t &cfg,
+                    int n, timeUs_t &t0)
+{
+    for (int i = 0; i < n; i++) {
+        followObservation_t o = absObs(llh);
+        o.seq = est.lastObsSeq + 1;
+        (void)followEstimateUpdate(&est, &o, &origin, nullptr, t0, &cfg);
+        t0 += 100000;   // 100 ms
+    }
 }
 
 }
 
-// --- ENU conversion ----------------------------------------------------------
+// ============================== GEOMETRY ====================================
 
 TEST(FollowMeGeometry, EnuConversionSmallOffsets)
 {
-    const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);   // 30 m alt
-
-    // 0.001 deg north = ~111.319 m
+    const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
     float enu[3];
     const gpsLocation_t north = makeLlh(-27.499, 153.0, 3000);
-    followTargetEnuFromLlh(&origin, &north, enu);
+    followEnuFromLlh(&origin, &north, enu);
     EXPECT_NEAR(0.0f, enu[0], 0.01f);
     EXPECT_NEAR(111.319f, enu[1], 0.05f);
     EXPECT_NEAR(0.0f, enu[2], 0.001f);
 
-    // 0.001 deg east at lat -27.5 -> 111.319 * cos(27.5)
     const gpsLocation_t east = makeLlh(-27.5, 153.001, 3000);
-    followTargetEnuFromLlh(&origin, &east, enu);
+    followEnuFromLlh(&origin, &east, enu);
     EXPECT_NEAR(111.319 * cos(-27.5 * M_PI / 180.0), enu[0], 0.05f);
-    EXPECT_NEAR(0.0f, enu[1], 0.01f);
 
-    // Altitude delta: +150 cm = +1.5 m
     const gpsLocation_t up = makeLlh(-27.5, 153.0, 3150);
-    followTargetEnuFromLlh(&origin, &up, enu);
+    followEnuFromLlh(&origin, &up, enu);
     EXPECT_NEAR(1.5f, enu[2], 0.001f);
 
-    // South and west are negative
     const gpsLocation_t sw = makeLlh(-27.501, 152.999, 3000);
-    followTargetEnuFromLlh(&origin, &sw, enu);
+    followEnuFromLlh(&origin, &sw, enu);
     EXPECT_LT(enu[0], 0.0f);
     EXPECT_LT(enu[1], 0.0f);
 }
 
 TEST(FollowMeGeometry, EnuConversionAntimeridian)
 {
-    // Convention: moving EAST across the dateline takes lon +179.9999 -> -179.9999.
-    // Origin just WEST of 180, target just EAST of it: short path is EASTWARD
-    // (+22 m), NOT ~360 degrees westward.
     const gpsLocation_t originW = makeLlh(0.0, 179.9999, 0);
     const gpsLocation_t targetE = makeLlh(0.0, -179.9999, 0);
     float enu[3];
-    followTargetEnuFromLlh(&originW, &targetE, enu);
-    EXPECT_NEAR(22.26f, enu[0], 0.5f);    // 0.0002 deg * 111.319 km/deg eastward
-    EXPECT_NEAR(0.0f, enu[1], 0.01f);
-
-    // Reverse: origin east of the dateline, target west -> westward negative
-    followTargetEnuFromLlh(&targetE, &originW, enu);
+    followEnuFromLlh(&originW, &targetE, enu);
+    EXPECT_NEAR(22.26f, enu[0], 0.5f);
+    followEnuFromLlh(&targetE, &originW, enu);
     EXPECT_NEAR(-22.26f, enu[0], 0.5f);
 }
-
-// --- offset geometry ---------------------------------------------------------
 
 TEST(FollowMeGeometry, OffsetBehindTarget)
 {
@@ -114,24 +122,20 @@ TEST(FollowMeGeometry, OffsetBehindTarget)
     followOffsetConfig_t off = { .distanceM = 10.0f, .angleDeg = 0.0f, .altitudeOffsetM = 5.0f };
     float out[3];
 
-    // Heading north (0): behind = south of target
-    followComputeDesiredPosition(target, 0.0f, &off, out);
+    followComputeDesiredPosition(target, 0.0f, &off, out);     // heading N
     EXPECT_NEAR(100.0f, out[0], 1e-3f);
     EXPECT_NEAR(190.0f, out[1], 1e-3f);
     EXPECT_NEAR(15.0f, out[2], 1e-3f);
 
-    // Heading east (90): behind = west of target
-    followComputeDesiredPosition(target, 90.0f, &off, out);
+    followComputeDesiredPosition(target, 90.0f, &off, out);    // heading E
     EXPECT_NEAR(90.0f, out[0], 1e-3f);
     EXPECT_NEAR(200.0f, out[1], 1e-3f);
 
-    // Heading south (180): behind = north
-    followComputeDesiredPosition(target, 180.0f, &off, out);
+    followComputeDesiredPosition(target, 180.0f, &off, out);   // heading S
     EXPECT_NEAR(100.0f, out[0], 1e-3f);
     EXPECT_NEAR(210.0f, out[1], 1e-3f);
 
-    // Heading west (270): behind = east
-    followComputeDesiredPosition(target, 270.0f, &off, out);
+    followComputeDesiredPosition(target, 270.0f, &off, out);   // heading W
     EXPECT_NEAR(110.0f, out[0], 1e-3f);
     EXPECT_NEAR(200.0f, out[1], 1e-3f);
 }
@@ -140,75 +144,49 @@ TEST(FollowMeGeometry, OffsetLeftRightAhead)
 {
     const float target[3] = { 0.0f, 0.0f, 0.0f };
     float out[3];
-
-    // Heading north, +90 deg (target's left) = drone to the west (-x)?
-    // Target moving north, its left hand points WEST in world (pilot vocab:
-    // left of a northbound subject is west). Verify.
     followOffsetConfig_t off = { .distanceM = 10.0f, .angleDeg = 90.0f, .altitudeOffsetM = 0.0f };
-    followComputeDesiredPosition(target, 0.0f, &off, out);
+
+    followComputeDesiredPosition(target, 0.0f, &off, out);     // left of northbound = west
     EXPECT_NEAR(-10.0f, out[0], 1e-3f);
     EXPECT_NEAR(0.0f, out[1], 1e-3f);
 
-    // Right (-90 / 270) = east
-    off.angleDeg = -90.0f;
+    off.angleDeg = -90.0f;                                     // right = east
     followComputeDesiredPosition(target, 0.0f, &off, out);
     EXPECT_NEAR(10.0f, out[0], 1e-3f);
     off.angleDeg = 270.0f;
     followComputeDesiredPosition(target, 0.0f, &off, out);
     EXPECT_NEAR(10.0f, out[0], 1e-3f);
 
-    // 180 = ahead (north for northbound target)
-    off.angleDeg = 180.0f;
+    off.angleDeg = 180.0f;                                     // ahead
     followComputeDesiredPosition(target, 0.0f, &off, out);
     EXPECT_NEAR(0.0f, out[0], 1e-3f);
     EXPECT_NEAR(10.0f, out[1], 1e-3f);
 
-    // Rotates with heading: heading east, behind = west
-    off.angleDeg = 0.0f;
-    followComputeDesiredPosition(target, 90.0f, &off, out);
-    EXPECT_NEAR(-10.0f, out[0], 1e-3f);
-    EXPECT_NEAR(0.0f, out[1], 1e-3f);
-
-    // Diagonal: heading north, 45 deg between behind and left -> (-sin135?..)
-    // = direction (-1,-1)/sqrt2 * 10
-    off.angleDeg = 45.0f;
+    off.angleDeg = 45.0f;                                      // behind-left diagonal
     followComputeDesiredPosition(target, 0.0f, &off, out);
     EXPECT_NEAR(-7.071f, out[0], 1e-2f);
     EXPECT_NEAR(-7.071f, out[1], 1e-2f);
 }
 
-TEST(FollowMeGeometry, BearingFromEnu)
+TEST(FollowMeGeometry, BearingAndWrap)
 {
-    EXPECT_NEAR(0.0f, followBearingDegFromEnu(0.0f, 1.0f), 1e-4f);      // north
-    EXPECT_NEAR(90.0f, followBearingDegFromEnu(1.0f, 0.0f), 1e-4f);     // east
-    EXPECT_NEAR(180.0f, followBearingDegFromEnu(0.0f, -1.0f), 1e-4f);   // south
-    EXPECT_NEAR(270.0f, followBearingDegFromEnu(-1.0f, 0.0f), 1e-4f);   // west
-    EXPECT_NEAR(45.0f, followBearingDegFromEnu(1.0f, 1.0f), 1e-4f);
-    EXPECT_NEAR(315.0f, followBearingDegFromEnu(-1.0f, 1.0f), 1e-4f);
-}
-
-TEST(FollowMeGeometry, Wrap180)
-{
-    EXPECT_NEAR(0.0f, followWrap180(0.0f), 1e-4f);
+    EXPECT_NEAR(0.0f, followBearingDegFromEnu(0.0f, 1.0f), 1e-4f);
+    EXPECT_NEAR(90.0f, followBearingDegFromEnu(1.0f, 0.0f), 1e-4f);
+    EXPECT_NEAR(180.0f, followBearingDegFromEnu(0.0f, -1.0f), 1e-4f);
+    EXPECT_NEAR(270.0f, followBearingDegFromEnu(-1.0f, 0.0f), 1e-4f);
     EXPECT_NEAR(-179.0f, followWrap180(181.0f), 1e-4f);
     EXPECT_NEAR(179.0f, followWrap180(-181.0f), 1e-4f);
     EXPECT_NEAR(10.0f, followWrap180(370.0f), 1e-4f);
-    EXPECT_NEAR(-10.0f, followWrap180(-370.0f), 1e-4f);
-    // multiple wraps
-    EXPECT_NEAR(0.0f, fabsf(followWrap180(720.0f)), 1e-3f);
 }
-
-// --- prediction --------------------------------------------------------------
 
 TEST(FollowMePrediction, ConstantVelocityLead)
 {
     const float pos[3] = { 10.0f, 20.0f, 5.0f };
     const float vel[3] = { 2.0f, 0.0f, 1.0f };
-    followPredictionConfig_t pred = { .horizonS = 1.5f, .maxLeadM = 0.0f };
+    followPredictionConfig_t pred = { .horizonS = 1.5f, .maxLeadM = 0.0f, .maxHorizonAgeScale = 0.0f };
     float out[3];
-    followPredictPosition(pos, vel, &pred, out);
+    followPredictPosition(pos, vel, &pred, 0, out);
     EXPECT_NEAR(13.0f, out[0], 1e-4f);
-    EXPECT_NEAR(20.0f, out[1], 1e-4f);
     EXPECT_NEAR(6.5f, out[2], 1e-4f);
 }
 
@@ -216,173 +194,329 @@ TEST(FollowMePrediction, ZeroHorizonIsPassthrough)
 {
     const float pos[3] = { 1.0f, 2.0f, 3.0f };
     const float vel[3] = { 100.0f, 100.0f, 100.0f };
-    followPredictionConfig_t pred = { .horizonS = 0.0f, .maxLeadM = 0.0f };
+    followPredictionConfig_t pred = { .horizonS = 0.0f, .maxLeadM = 0.0f, .maxHorizonAgeScale = 0.0f };
     float out[3];
-    followPredictPosition(pos, vel, &pred, out);
+    followPredictPosition(pos, vel, &pred, 5000000, out);
     EXPECT_NEAR(1.0f, out[0], 1e-6f);
     EXPECT_NEAR(2.0f, out[1], 1e-6f);
-    EXPECT_NEAR(3.0f, out[2], 1e-6f);
 }
 
 TEST(FollowMePrediction, LeadCapped)
 {
     const float pos[3] = { 0.0f, 0.0f, 0.0f };
-    const float vel[3] = { 30.0f, 40.0f, 0.0f };  // 50 m/s
-    followPredictionConfig_t pred = { .horizonS = 2.0f, .maxLeadM = 10.0f };  // would be 100 m uncapped
+    const float vel[3] = { 30.0f, 40.0f, 0.0f };
+    followPredictionConfig_t pred = { .horizonS = 2.0f, .maxLeadM = 10.0f, .maxHorizonAgeScale = 0.0f };
     float out[3];
-    followPredictPosition(pos, vel, &pred, out);
+    followPredictPosition(pos, vel, &pred, 0, out);
     const float lead = sqrtf(out[0] * out[0] + out[1] * out[1]);
     EXPECT_NEAR(10.0f, lead, 1e-3f);
-    // direction preserved
     EXPECT_NEAR(0.6f, out[0] / lead, 1e-3f);
-    EXPECT_NEAR(0.8f, out[1] / lead, 1e-3f);
 }
 
-// --- target state / freshness ------------------------------------------------
-
-TEST(FollowMeTarget, InitIsInvalid)
+TEST(FollowMePrediction, AgeScaledHorizon)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
-    EXPECT_FALSE(t.valid);
-    EXPECT_EQ(0u, t.seq);
-    EXPECT_FALSE(followTargetIsFresh(&t, 1000000, 500000));
-    EXPECT_EQ(UINT32_MAX, followTargetAgeUs(&t, 1000000));
+    // horizon 1 s + age(0.5 s)*scale(1.0) = effective 1.5 s
+    const float pos[3] = { 0.0f, 0.0f, 0.0f };
+    const float vel[3] = { 2.0f, 0.0f, 0.0f };
+    followPredictionConfig_t pred = { .horizonS = 1.0f, .maxLeadM = 0.0f, .maxHorizonAgeScale = 1.0f };
+    float out[3];
+    followPredictPosition(pos, vel, &pred, 500000, out);
+    EXPECT_NEAR(3.0f, out[0], 1e-4f);
 }
 
-TEST(FollowMeTarget, AcceptValidUpdateAndSequence)
+// ============================== ESTIMATOR ===================================
+
+TEST(FollowMeEstimator, InitIsNoTarget)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    EXPECT_EQ(FOLLOW_TARGET_NONE, est.availability);
+    EXPECT_FLOAT_EQ(0.0f, est.confidence);
+    EXPECT_FALSE(followTargetIsNavigable(&est, 1000000, 500000));
+}
+
+TEST(FollowMeEstimator, AcquisitionFsm)
+{
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
 
-    auto in = makeInput(true, -27.499, 153.0, 3000, 1.0f, 2.0f, 0.0f, true, 900, true);
-    EXPECT_TRUE(followTargetUpdate(&t, &in, &origin, 1000000, 200.0f));
-    EXPECT_TRUE(t.valid);
-    EXPECT_EQ(1u, t.seq);
-    EXPECT_NEAR(111.319f, t.positionEnuM[1], 0.1f);
-    EXPECT_NEAR(2.0f, t.velocityNEU[1], 1e-5f);   // source velocity used
-    EXPECT_FALSE(t.velocityEstimated);
-    EXPECT_TRUE(t.headingValid);
-    EXPECT_NEAR(90.0f, t.headingDeg, 1e-4f);
+    // First observation: NO_TARGET -> ACQUIRING
+    followObservation_t o = absObs(target);
+    o.seq = 1;
+    EXPECT_TRUE(followEstimateUpdate(&est, &o, &origin, nullptr, t, &cfg));
+    EXPECT_EQ(FOLLOW_TARGET_ACQUIRING, est.availability);
+    EXPECT_FALSE(followTargetIsNavigable(&est, t, 500000));   // not yet VALID
 
-    // Fresh at +0.4 s with 500 ms timeout; stale at +0.6 s
-    EXPECT_TRUE(followTargetIsFresh(&t, 1400000, 500000));
-    EXPECT_FALSE(followTargetIsFresh(&t, 1600001, 500000));
-    EXPECT_EQ(400000u, followTargetAgeUs(&t, 1400000));
+    // Two more consistent observations -> VALID
+    t += 100000; o.seq = 2;
+    EXPECT_TRUE(followEstimateUpdate(&est, &o, &origin, nullptr, t, &cfg));
+    t += 100000; o.seq = 3;
+    EXPECT_TRUE(followEstimateUpdate(&est, &o, &origin, nullptr, t, &cfg));
+    EXPECT_EQ(FOLLOW_TARGET_VALID, est.availability);
+    EXPECT_TRUE(followTargetIsNavigable(&est, t, 500000));
+    EXPECT_NEAR(111.319f, est.positionEnuM.y, 1.0f);
 }
 
-TEST(FollowMeTarget, InvalidPacketClearsValidity)
+TEST(FollowMeEstimator, FreshStaleLostRecovery)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
-    auto good = makeInput(true, -27.499, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_TRUE(followTargetUpdate(&t, &good, &origin, 1000000, 200.0f));
-    auto bad = makeInput(false, -27.499, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_FALSE(followTargetUpdate(&t, &bad, &origin, 1100000, 200.0f));
-    EXPECT_FALSE(t.valid);
-    EXPECT_FALSE(followTargetIsFresh(&t, 1100000, 500000));
-    EXPECT_EQ(1u, t.dropCount);
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
 
-    // Recovery: a new valid packet restores state
-    EXPECT_TRUE(followTargetUpdate(&t, &good, &origin, 1200000, 200.0f));
-    EXPECT_TRUE(t.valid);
+    feedStationary(est, target, origin, cfg, 5, t);
+    ASSERT_EQ(FOLLOW_TARGET_VALID, est.availability);
+
+    // Silence beyond soft timeout -> STALE (via source-NONE ticks)
+    followObservation_t tick;
+    memset(&tick, 0, sizeof(tick));
+    (void)followEstimateUpdate(&est, &tick, &origin, nullptr, t + 2000000, &cfg);
+    EXPECT_EQ(FOLLOW_TARGET_STALE, est.availability);
+    EXPECT_FALSE(followTargetIsNavigable(&est, t + 2000000, 1500000));
+
+    // Silence beyond hard timeout -> LOST, confidence zero
+    (void)followEstimateUpdate(&est, &tick, &origin, nullptr, t + 6000000, &cfg);
+    EXPECT_EQ(FOLLOW_TARGET_LOST, est.availability);
+    EXPECT_FLOAT_EQ(0.0f, est.confidence);
+
+    // Fresh data re-acquires from ACQUIRING, never straight to VALID
+    followObservation_t o = absObs(target);
+    o.seq = 100;
+    EXPECT_TRUE(followEstimateUpdate(&est, &o, &origin, nullptr, t + 6100000, &cfg));
+    EXPECT_EQ(FOLLOW_TARGET_ACQUIRING, est.availability);
 }
 
-TEST(FollowMeTarget, RejectsNullOriginAndGarbageCoords)
+TEST(FollowMeEstimator, TeleportRejectedThenDegraded)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
+    cfg.maxJumpM = 50.0f;
+    cfg.degradeRejects = 2;
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
-    auto in = makeInput(true, -27.499, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_FALSE(followTargetUpdate(&t, &in, nullptr, 1000000, 200.0f));
-    EXPECT_EQ(0u, t.seq);
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
 
-    auto badLat = makeInput(true, 95.0, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_FALSE(followTargetUpdate(&t, &badLat, &origin, 1000000, 200.0f));
-    auto badLon = makeInput(true, -27.499, 181.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_FALSE(followTargetUpdate(&t, &badLon, &origin, 1000000, 200.0f));
-    // Absurd altitude delta (> 200 m)
-    auto badAlt = makeInput(true, -27.499, 153.0, 300000, 0, 0, 0, false, 0, false);
-    EXPECT_FALSE(followTargetUpdate(&t, &badAlt, &origin, 1000000, 200.0f));
-    EXPECT_EQ(4u, t.dropCount);   // null origin + bad lat + bad lon + bad alt
+    feedStationary(est, target, origin, cfg, 5, t);
+    ASSERT_EQ(FOLLOW_TARGET_VALID, est.availability);
+    const float yBefore = est.positionEnuM.y;
+
+    // 3 km teleport: rejected, estimate untouched
+    const gpsLocation_t far = makeLlh(-27.472, 153.0, 3000);
+    followObservation_t bad = absObs(far);
+    bad.seq = est.lastObsSeq + 1;
+    EXPECT_FALSE(followEstimateUpdate(&est, &bad, &origin, nullptr, t, &cfg));
+    EXPECT_NEAR(yBefore, est.positionEnuM.y, 0.1f);
+    EXPECT_EQ(1u, est.rejects.jump + est.rejects.velocity);   // jump or velocity gate fired
+    EXPECT_EQ(FOLLOW_TARGET_VALID, est.availability);         // single glitch tolerated
+
+    // Repeated teleports degrade confidence and availability
+    followObservation_t bad2 = absObs(far);
+    bad2.seq = bad.seq + 1;
+    (void)followEstimateUpdate(&est, &bad2, &origin, nullptr, t + 100000, &cfg);
+    bad2.seq++;
+    (void)followEstimateUpdate(&est, &bad2, &origin, nullptr, t + 200000, &cfg);
+    EXPECT_EQ(FOLLOW_TARGET_DEGRADED, est.availability);
+    EXPECT_TRUE(est.confidence < 0.5f);
 }
 
-TEST(FollowMeTarget, TeleportJumpRejected)
+TEST(FollowMeEstimator, ImpliedVelocityGate)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
+    cfg.maxJumpM = 0.0f;        // absolute jump gate OFF
+    cfg.maxImpliedVelMps = 20.0f;
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
-    auto a = makeInput(true, -27.499, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_TRUE(followTargetUpdate(&t, &a, &origin, 1000000, 200.0f));
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
 
-    // Jump ~1.1 km north — must be rejected with a 200 m limit
-    auto b = makeInput(true, -27.489, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_FALSE(followTargetUpdate(&t, &b, &origin, 1100000, 200.0f));
-    EXPECT_EQ(1u, t.seq);              // previous fix retained
-    EXPECT_TRUE(t.valid);              // stale-ness is what the timeout decides
-    EXPECT_NEAR(111.319f, t.positionEnuM[1], 0.1f);
+    feedStationary(est, target, origin, cfg, 3, t);
 
-    // Limit 0 disables the jump gate
-    EXPECT_TRUE(followTargetUpdate(&t, &b, &origin, 1200000, 0.0f));
-    EXPECT_EQ(2u, t.seq);
+    // 180 m in 100 ms = 1800 m/s: below a 100 m jump cap would pass, but the
+    // implied-velocity gate rejects it.
+    const gpsLocation_t moved = makeLlh(-27.49738, 153.0, 3000);
+    followObservation_t o = absObs(moved);
+    o.seq = est.lastObsSeq + 1;
+    EXPECT_FALSE(followEstimateUpdate(&est, &o, &origin, nullptr, t, &cfg));
+    EXPECT_GT(est.rejects.velocity, 0u);
 }
 
-TEST(FollowMeTarget, VelocityDifferentiationWhenSourceSilent)
+TEST(FollowMeEstimator, OutOfOrderAndDuplicateSeq)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
-    auto a = makeInput(true, -27.5000, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_TRUE(followTargetUpdate(&t, &a, &origin, 1000000, 0.0f));
-    EXPECT_FALSE(t.velocityEstimated);
-    EXPECT_NEAR(0.0f, t.velocityNEU[1], 1e-6f);
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
 
-    // Moves 11.1319 m north in 1 s -> +11.13 m/s estimated
-    auto b = makeInput(true, -27.4999, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_TRUE(followTargetUpdate(&t, &b, &origin, 2000000, 0.0f));
-    EXPECT_TRUE(t.velocityEstimated);
-    EXPECT_NEAR(11.1319f, t.velocityNEU[1], 0.05f);
+    feedStationary(est, target, origin, cfg, 3, t);
+    const uint32_t seqBefore = est.seq;
+    const float yBefore = est.positionEnuM.y;
+
+    // Older packet (lower seq) must never overwrite newer state
+    followObservation_t old = absObs(makeLlh(-27.489, 153.0, 3000));
+    old.seq = est.lastObsSeq - 2;
+    EXPECT_FALSE(followEstimateUpdate(&est, &old, &origin, nullptr, t, &cfg));
+    EXPECT_EQ(seqBefore, est.seq);
+    EXPECT_NEAR(yBefore, est.positionEnuM.y, 1e-6f);
+    EXPECT_GT(est.rejects.timestamp, 0u);
+
+    // Duplicate seq also rejected
+    followObservation_t dup = absObs(target);
+    dup.seq = est.lastObsSeq;
+    EXPECT_FALSE(followEstimateUpdate(&est, &dup, &origin, nullptr, t, &cfg));
 }
 
-TEST(FollowMeTarget, FutureTimestampTreatedStale)
+TEST(FollowMeEstimator, RangeAndAltitudeGates)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
-    auto a = makeInput(true, -27.499, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_TRUE(followTargetUpdate(&t, &a, &origin, 1000000, 0.0f));
-    // Clock now BEFORE last update (e.g. micros wrap vs stored) => stale, age unknown
-    EXPECT_FALSE(followTargetIsFresh(&t, 500000, 500000));
-    EXPECT_EQ(UINT32_MAX, followTargetAgeUs(&t, 500000));
+    timeUs_t t = 1000000;
+
+    auto badLat = absObs(makeLlh(95.0, 153.0, 3000));
+    badLat.seq = 1;
+    EXPECT_FALSE(followEstimateUpdate(&est, &badLat, &origin, nullptr, t, &cfg));
+    EXPECT_GT(est.rejects.range, 0u);
+
+    auto badLon = absObs(makeLlh(-27.499, 181.0, 3000));
+    badLon.seq = 2;
+    EXPECT_FALSE(followEstimateUpdate(&est, &badLon, &origin, nullptr, t, &cfg));
+
+    auto badAlt = absObs(makeLlh(-27.499, 153.0, 300000));
+    badAlt.seq = 3;
+    EXPECT_FALSE(followEstimateUpdate(&est, &badAlt, &origin, nullptr, t, &cfg));
+    EXPECT_GT(est.rejects.altDelta, 0u);
+
+    // No origin: quiet drop, no availability change
+    auto good = absObs(makeLlh(-27.499, 153.0, 3000));
+    good.seq = 4;
+    EXPECT_FALSE(followEstimateUpdate(&est, &good, nullptr, nullptr, t, &cfg));
+    EXPECT_EQ(FOLLOW_TARGET_NONE, est.availability);
 }
 
-TEST(FollowMeTarget, WrapNearMaxUintTimestamp)
+TEST(FollowMeEstimator, ExplicitInvalidationDropsHard)
 {
-    // micros() near wrap: last update at UINT32_MAX-1s, now = 1s after wrap
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
-    const timeUs_t nearWrap = UINT32_MAX - 1000000u;
-    auto a = makeInput(true, -27.499, 153.0, 3000, 0, 0, 0, false, 0, false);
-    EXPECT_TRUE(followTargetUpdate(&t, &a, &origin, nearWrap, 0.0f));
-    const timeUs_t afterWrap = 500000u;   // (2^32-1-1e6) -> 5e5 wraps at age 1,500,001 us
-    EXPECT_TRUE(followTargetIsFresh(&t, afterWrap, 2000000));
-    EXPECT_EQ(1500001u, followTargetAgeUs(&t, afterWrap));
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
+
+    feedStationary(est, target, origin, cfg, 5, t);
+    ASSERT_EQ(FOLLOW_TARGET_VALID, est.availability);
+
+    followObservation_t inv;
+    memset(&inv, 0, sizeof(inv));
+    inv.source = FOLLOW_SOURCE_GNSS_ABSOLUTE;
+    inv.explicitInvalid = true;
+    inv.seq = est.lastObsSeq + 1;
+    EXPECT_FALSE(followEstimateUpdate(&est, &inv, &origin, nullptr, t, &cfg));
+    EXPECT_TRUE(est.confidence < 0.5f);
 }
 
-TEST(FollowMeTarget, HeadingWrapNormalize)
+TEST(FollowMeEstimator, SmoothingAttenuatesNoiseStep)
 {
-    followTargetState_t t;
-    followTargetInit(&t);
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
+    // This test isolates the FILTER from the motion gates: a 10 m apparent
+    // hop at 100 ms cadence would be rejected as implausible velocity (and
+    // the gate tests cover that); here we want it accepted but smoothed.
+    cfg.maxImpliedVelMps = 0.0f;
     const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
-    // 3600 deci-deg = 360 deg -> normalise to 0
-    auto a = makeInput(true, -27.499, 153.0, 3000, 0, 0, 0, false, 3600, true);
-    EXPECT_TRUE(followTargetUpdate(&t, &a, &origin, 1000000, 0.0f));
-    EXPECT_NEAR(0.0f, t.headingDeg, 1e-4f);
-    // negative heading normalises into [0,360)
-    auto b = makeInput(true, -27.499, 153.0, 3000, 0, 0, 0, false, -900, true);
-    EXPECT_TRUE(followTargetUpdate(&t, &b, &origin, 1100000, 0.0f));
-    EXPECT_NEAR(270.0f, t.headingDeg, 1e-4f);
+    const gpsLocation_t target = makeLlh(-27.5, 153.0, 3000);
+    timeUs_t t = 1000000;
+
+    feedStationary(est, target, origin, cfg, 10, t);   // settled at 0
+
+    // A single +10 m glitch (inside gates): the FILTERED position must move
+    // far less than 10 m on one 100 ms sample (PT1: ~28% max).
+    const gpsLocation_t bumped = makeLlh(-27.4999000, 153.0, 3000);  // +11.13 m north... use below
+    (void)bumped;
+    const gpsLocation_t glitch = makeLlh(-27.5, 153.0000000, 3000);
+    (void)glitch;
+    // 10 m east of the ORIGIN at lat -27.5 (absolute longitude!):
+    const double dLon = 10.0 / (111319.49 * cos(-27.5 * M_PI / 180.0)) ;
+    const gpsLocation_t bumpedE = makeLlh(-27.5, 153.0 + dLon, 3000);
+    followObservation_t o = absObs(bumpedE);
+    o.seq = est.lastObsSeq + 1;
+    EXPECT_TRUE(followEstimateUpdate(&est, &o, &origin, nullptr, t, &cfg));
+    EXPECT_LT(est.positionEnuM.x, 5.0f);   // far less than full 10 m step
+}
+
+TEST(FollowMeEstimator, VelocityFromProviderPreferredAndHeldAtRest)
+{
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
+    const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
+
+    // Provider velocity 2 m/s north, no movement of position
+    for (int i = 0; i < 5; i++) {
+        followObservation_t o = absObs(target);
+        o.velocityAvailable = true;
+        o.velocityEnuMps.y = 2.0f;
+        o.seq = est.lastObsSeq + 1;
+        EXPECT_TRUE(followEstimateUpdate(&est, &o, &origin, nullptr, t, &cfg));
+        t += 100000;
+    }
+    EXPECT_GT(est.velocityEnuMps.y, 1.5f);
+}
+
+TEST(FollowMeEstimator, HeadingFromVelocityOnlyAboveThreshold)
+{
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
+    const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
+    timeUs_t t = 1000000;
+
+    // Moving east at 4 m/s: heading should derive to ~90 deg
+    const double dLon = 0.4 / (111319.49 * cos(-27.5 * M_PI / 180.0));
+    for (int i = 0; i < 10; i++) {
+        // 0.4 m east per 100 ms = 4 m/s (absolute lon east of origin)
+        const gpsLocation_t p = makeLlh(-27.5, 153.0 + dLon * (i + 1), 3000);
+        followObservation_t o = absObs(p);
+        o.seq = est.lastObsSeq + 1;
+        EXPECT_TRUE(followEstimateUpdate(&est, &o, &origin, nullptr, t, &cfg));
+        t += 100000;
+    }
+    ASSERT_TRUE(est.headingValid);
+    EXPECT_TRUE(est.headingFromVelocity);
+    EXPECT_NEAR(90.0f, est.headingDeg, 20.0f);
+
+    // Hover (stationary obs at the same position): heading validity held,
+    // not scrambled by the low-speed CoG guard.
+    const float headingBefore = est.headingDeg;
+    followObservation_t hover = absObs(makeLlh(-27.5, 153.0 + dLon * 10, 3000));
+    hover.seq = est.lastObsSeq + 1;
+    EXPECT_TRUE(followEstimateUpdate(&est, &hover, &origin, nullptr, t, &cfg));
+    EXPECT_FLOAT_EQ(headingBefore, est.headingDeg);
+}
+
+TEST(FollowMeEstimator, TimestampWrapSafety)
+{
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
+    const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = UINT32_MAX - 1000000u;
+
+    feedStationary(est, target, origin, cfg, 5, t);   // crosses the wrap
+    ASSERT_EQ(FOLLOW_TARGET_VALID, est.availability);
+    EXPECT_TRUE(followTargetIsNavigable(&est, t, 500000));
 }

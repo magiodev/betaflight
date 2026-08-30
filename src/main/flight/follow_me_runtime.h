@@ -30,9 +30,9 @@
 // Initialise runtime state (called from fc init sequence).
 void followMeInit(void);
 
-// Ingest an external target packet (from MSP handler / synthetic harness).
-// nowUs must be the current micros() timestamp.
-void followMeSetTarget(const followTargetInput_t *in, timeUs_t nowUs);
+// Provider entry point: ingest one target observation (MSP handler /
+// synthetic harness). nowUs must be the current micros() timestamp.
+void followMeSetObservation(const followObservation_t *obs, timeUs_t nowUs);
 
 // Per-cycle state machine + navigation driver. Call from processRxModes()
 // once per RC frame (same cadence as flightPlanNavUpdate).
@@ -43,11 +43,14 @@ followState_e followMeGetState(void);
 
 typedef struct followMeDiagnostics_s {
     followState_e state;
+    followAvailability_e availability;
     float distanceToTargetM;
     float distanceErrorM;
+    float confidence;           // 0-100 percent
     uint32_t targetAgeMs;
     uint32_t targetSeq;
     uint32_t dropCount;
+    uint8_t posUncertaintyDm;
 } followMeDiagnostics_t;
 
 const followMeDiagnostics_t *followMeGetDiagnostics(void);

@@ -6,7 +6,7 @@
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * Distributed in the hope that it will be useful,
+ * Betaflight is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
  *
@@ -19,6 +19,7 @@
  */
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,22 +29,407 @@
 #include "common/vector.h"
 
 // Signed 32-bit timestamp comparison (upstream cmp32 convention, time.h)
-static inline bool followTimeAfter(timeUs_t a, timeUs_t b) { return (int32_t)(a - b) > 0; }
+static inline bool timeAfter(timeUs_t a, timeUs_t b) { return (int32_t)(a - b) > 0; }
+static inline float sqf(float x) { return x * x; }
 
-// Elevation-angle sanity window for external altitudes (baro/GPS garbage
-// filter): reject altitudes further than this from the origin.
-#define FOLLOW_ALT_LIMIT_M 200.0f
+// ---------------------------------------------------------------------------
+// Smoothing constants (Level 2: PT1 with outlier gating. A Kalman filter is
+// deliberately NOT used yet — see ADR; every complexity step must show
+// measured benefit in the benchmark suite first.)
+// ---------------------------------------------------------------------------
 
-void followTargetInit(followTargetState_t *t)
+// Position filter time constant, seconds. At 5-10 Hz provider rates this
+// smooths consumer-GNSS noise without visibly lagging a walking target.
+#define FOLLOW_POS_TAU_S         0.30f
+// Velocity filter time constant (velocity estimate smoothing).
+#define FOLLOW_VEL_TAU_S         1.0f
+// Outlier gate: a packet accepted past this multiple of the modelled
+// uncertainty still updates, but less than 3x never fights the filter; the
+// hard reject is maxJumpM. Between gate and reject the filter keeps its
+// trust and confidence dips.
+#define FOLLOW_OUTLIER_SCALE     3.0f
+
+// Confidence dynamics
+#define FOLLOW_CONF_ACCEPT       0.20f   // gain per accepted observation
+#define FOLLOW_CONF_REJECT       0.10f   // loss per rejected observation
+#define FOLLOW_CONF_DECAY_S      0.02f   // loss per second without observations
+#define FOLLOW_CONF_STALE_CAP    0.40f   // DEGRADED cap when rejects pile up
+#define FOLLOW_ACQUIRE_CONF      0.60f   // minimum confidence to reach VALID
+
+// Distance-from-filter gate beyond which an accepted outlier snaps the filter
+#define FOLLOW_SNAP_DIST_M       30.0f
+
+// Confidence hit for a teleported/jumped observation (implausible motion is
+// worse evidence than a plain bad packet)
+#define FOLLOW_CONF_TELEPORT     0.30f
+
+// ---------------------------------------------------------------------------
+// Estimate lifecycle
+// ---------------------------------------------------------------------------
+
+void followEstimateInit(followEstimate_t *est)
 {
-    memset(t, 0, sizeof(*t));
-    t->lastUpdateUs = 0;    // "never" — callers must check valid/age, not zero
+    memset(est, 0, sizeof(*est));
+    est->availability = FOLLOW_TARGET_NONE;
+    est->confidence = 0.0f;
 }
 
-void followTargetEnuFromLlh(const gpsLocation_t *origin, const gpsLocation_t *llh, float enuM[3])
+static float confConstrain(float c)
+{
+    return c < 0.0f ? 0.0f : (c > 1.0f ? 1.0f : c);
+}
+
+static void degrade(followEstimate_t *est, const followValidationConfig_t *cfg, float confLoss)
+{
+    est->confidence = confConstrain(est->confidence - confLoss);
+    // A single glitch stays survivable (confidence dips, availability holds);
+    // it takes degradeRejects consecutive rejects to flip VALID -> DEGRADED.
+    if (est->availability == FOLLOW_TARGET_VALID &&
+        est->consecutiveRejects >= cfg->degradeRejects) {
+        est->availability = FOLLOW_TARGET_DEGRADED;
+    }
+}
+
+bool followEstimateUpdate(followEstimate_t *est,
+                          const followObservation_t *obs,
+                          const gpsLocation_t *origin,
+                          const vector3_t *dronePosEnuM,
+                          timeUs_t nowUs,
+                          const followValidationConfig_t *cfg)
+{
+    // Record "saw something" for the confidence-decay timer. A source-NONE
+    // observation is a pure tick: only the staleness/decay machinery above
+    // applies, no reject accounting (the FC calls this every control cycle
+    // even when no packets arrive).
+    const bool tickOnly = (obs->source == FOLLOW_SOURCE_NONE);
+    if (!tickOnly) {
+        est->lastObsUs = nowUs;
+    }
+
+    // ---- staleness / timeout progression (runs every call) ---------------
+    if (est->availability != FOLLOW_TARGET_NONE && est->acceptedCount > 0) {
+        const timeUs_t ageUs = timeAfter(nowUs, est->lastAcceptedUs) ? (nowUs - est->lastAcceptedUs) : 0;
+        const timeUs_t softUs = (timeUs_t)cfg->softTimeoutMs * 1000U;
+        const timeUs_t hardUs = (timeUs_t)cfg->hardTimeoutMs * 1000U;
+        if (ageUs > hardUs) {
+            if (est->availability != FOLLOW_TARGET_LOST) {
+                est->availability = FOLLOW_TARGET_LOST;
+                est->confidence = 0.0f;
+            }
+        } else if (ageUs > softUs &&
+                   (est->availability == FOLLOW_TARGET_VALID || est->availability == FOLLOW_TARGET_DEGRADED)) {
+            est->availability = FOLLOW_TARGET_STALE;
+            est->confidence = confConstrain(fminf(est->confidence, FOLLOW_CONF_STALE_CAP));
+        }
+        // confidence bleeds toward uncertainty while unobserved
+        if (timeAfter(nowUs, est->lastObsUs)) {
+            const float dt = (nowUs - est->lastObsUs) * 1e-6f;
+            est->confidence = confConstrain(est->confidence - dt * FOLLOW_CONF_DECAY_S);
+        }
+    }
+
+    // ---- explicit invalidation -------------------------------------------
+    // The provider positively states it has no target — trusted signal, not
+    // a glitch: drop straight to LOST with zero confidence. Re-acquisition
+    // from ACQUIRING is required before navigation resumes.
+    if (tickOnly) {
+        return false;
+    }
+    if (obs->explicitInvalid) {
+        est->consecutiveRejects++;
+        est->acquireRun = 0;
+        est->rejects.invalid++;
+        est->confidence = 0.0f;
+        if (est->availability != FOLLOW_TARGET_NONE) {
+            est->availability = FOLLOW_TARGET_LOST;
+        }
+        return false;
+    }
+
+    // ---- source checks ----------------------------------------------------
+    const bool hasAbs = obs->absoluteAvailable;
+    const bool hasRel = obs->relativeAvailable;
+    if (!hasAbs && !hasRel) {
+        est->rejects.invalid++;
+        est->consecutiveRejects++;
+        est->acquireRun = 0;
+        degrade(est, cfg, FOLLOW_CONF_REJECT);
+        return false;
+    }
+    if (hasRel && !obs->absoluteAvailable && cfg->maxRelRangeM <= 0.0f) {
+        // relative providers unsupported while no absolute anchor exists
+        est->rejects.invalid++;
+        est->consecutiveRejects++;
+        est->acquireRun = 0;
+        degrade(est, cfg, FOLLOW_CONF_REJECT);
+        return false;
+    }
+
+    // ---- sequence ordering (out-of-order / duplicate protection) ---------
+    if (obs->seq != 0) {
+        if (est->lastObsSeq != 0 && (int32_t)(obs->seq - est->lastObsSeq) <= 0) {
+            est->rejects.timestamp++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            degrade(est, cfg, FOLLOW_CONF_REJECT);
+            return false;
+        }
+    }
+    est->lastObsSeq = obs->seq;
+
+    // ---- project observation into the ENU frame ---------------------------
+    float posEnu[3];
+    if (hasAbs) {
+        if (!origin) {
+            // Cannot build ENU without arm origin: stay NO_TARGET quietly.
+            est->rejects.range++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            return false;
+        }
+        if (llabs(obs->llh.lat) > 90L * GPS_DEGREES_DIVIDER ||
+            llabs(obs->llh.lon) > 180L * GPS_DEGREES_DIVIDER) {
+            est->rejects.range++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            degrade(est, cfg, FOLLOW_CONF_REJECT);
+            return false;
+        }
+        followEnuFromLlh(origin, &obs->llh, posEnu);
+        if (!isfinite(posEnu[0]) || !isfinite(posEnu[1]) || !isfinite(posEnu[2])) {
+            est->rejects.range++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            degrade(est, cfg, FOLLOW_CONF_REJECT);
+            return false;
+        }
+        if (fabsf(posEnu[2]) > cfg->maxAltDeltaM) {
+            est->rejects.altDelta++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            degrade(est, cfg, FOLLOW_CONF_REJECT);
+            return false;
+        }
+    } else {
+        // Relative-only observation: anchor at the drone.
+        if (!dronePosEnuM) {
+            est->rejects.relRange++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            return false;
+        }
+        const float range = sqrtf(sqf(obs->relativeEnuM.x) + sqf(obs->relativeEnuM.y) + sqf(obs->relativeEnuM.z));
+        if (cfg->maxRelRangeM > 0.0f && range > cfg->maxRelRangeM) {
+            est->rejects.relRange++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            degrade(est, cfg, FOLLOW_CONF_REJECT);
+            return false;
+        }
+        posEnu[0] = dronePosEnuM->x + obs->relativeEnuM.x;
+        posEnu[1] = dronePosEnuM->y + obs->relativeEnuM.y;
+        posEnu[2] = dronePosEnuM->z + obs->relativeEnuM.z;
+    }
+
+    // ---- motion-plausibility gates ----------------------------------------
+    const bool hadState = est->positionValid && timeAfter(nowUs, est->lastAcceptedUs);
+    if (hadState) {
+        const float dtS = (nowUs - est->lastAcceptedUs) * 1e-6f;
+        const float dx = posEnu[0] - est->positionEnuM.x;
+        const float dy = posEnu[1] - est->positionEnuM.y;
+        const float jump = sqrtf(sqf(dx) + sqf(dy));
+
+        if (cfg->maxJumpM > 0.0f && jump > cfg->maxJumpM) {
+            est->rejects.jump++;
+            est->consecutiveRejects++;
+            est->acquireRun = 0;
+            degrade(est, cfg, FOLLOW_CONF_TELEPORT);   // implausible motion hurts trust extra
+            return false;
+        }
+        if (dtS > 0.001f && cfg->maxImpliedVelMps > 0.0f) {
+            const float impliedVel = jump / dtS;
+            if (impliedVel > cfg->maxImpliedVelMps) {
+                est->rejects.velocity++;
+                est->consecutiveRejects++;
+                est->acquireRun = 0;
+                degrade(est, cfg, FOLLOW_CONF_TELEPORT);
+                return false;
+            }
+            if (cfg->maxImpliedAccMps2 > 0.0f && est->acceptedCount > 1) {
+                const float dvel = sqrtf(sqf(obs->velocityEnuMps.x - est->velocityEnuMps.x) +
+                                         sqf(obs->velocityEnuMps.y - est->velocityEnuMps.y));
+                if (dvel / dtS > cfg->maxImpliedAccMps2) {
+                    est->rejects.accel++;
+                    est->consecutiveRejects++;
+                    est->acquireRun = 0;
+                    degrade(est, cfg, FOLLOW_CONF_REJECT);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // ---- ACCEPT -------------------------------------------------------------
+    est->consecutiveRejects = 0;
+    est->acquireRun++;
+    est->source = obs->source;
+
+    // Keep the raw previous accepted position for implied-velocity maths
+    // (est->positionEnuM is smoothed in place below).
+    float prevEnu[3] = { est->positionEnuM.x, est->positionEnuM.y, est->positionEnuM.z };
+
+    // Position: PT1 smooth, snap when far (boot, or legitimate fast target
+    // after a long drop-out — the filter must not crawl 30 m).
+    if (!est->positionValid) {
+        est->positionEnuM.x = posEnu[0];
+        est->positionEnuM.y = posEnu[1];
+        est->positionEnuM.z = posEnu[2];
+        est->positionValid = true;
+    } else {
+        const float dtS = timeAfter(nowUs, est->lastAcceptedUs) ? (nowUs - est->lastAcceptedUs) * 1e-6f : 0.0f;
+        const float dx = posEnu[0] - prevEnu[0];
+        const float dy = posEnu[1] - prevEnu[1];
+        const float dist = sqrtf(sqf(dx) + sqf(dy));
+        if (dist > FOLLOW_SNAP_DIST_M) {
+            est->positionEnuM.x = posEnu[0];
+            est->positionEnuM.y = posEnu[1];
+            est->positionEnuM.z = posEnu[2];
+        } else {
+            const float alpha = dtS > 0.0f ? 1.0f - expf(-dtS / FOLLOW_POS_TAU_S) : 1.0f;
+            est->positionEnuM.x += alpha * dx;
+            est->positionEnuM.y += alpha * (posEnu[1] - prevEnu[1]);
+            est->positionEnuM.z += alpha * (posEnu[2] - prevEnu[2]);
+        }
+    }
+
+    // Velocity: provider velocity wins (GNSS Doppler beats differencing);
+    // implied velocity otherwise; cross-check both when available.
+    const bool dtOk = timeAfter(nowUs, est->lastAcceptedUs);
+    const float dtS2 = dtOk ? (nowUs - est->lastAcceptedUs) * 1e-6f : 0.0f;
+    float velRaw[3] = { est->velocityEnuMps.x, est->velocityEnuMps.y, est->velocityEnuMps.z };
+    if (obs->velocityAvailable) {
+        velRaw[0] = obs->velocityEnuMps.x;
+        velRaw[1] = obs->velocityEnuMps.y;
+        velRaw[2] = obs->velocityEnuMps.z;
+        if (dtOk && cfg->velConsistencyMps > 0.0f && est->acceptedCount > 0) {
+            const float implied[3] = {
+                (posEnu[0] - prevEnu[0]) / dtS2,
+                (posEnu[1] - prevEnu[1]) / dtS2,
+                (posEnu[2] - prevEnu[2]) / dtS2,
+            };
+            const float dis = sqrtf(sqf(velRaw[0] - implied[0]) + sqf(velRaw[1] - implied[1]));
+            est->velConsistencyMps = dis;
+            if (dis > cfg->velConsistencyMps) {
+                // disagreement: trust neither fully, bleed confidence
+                est->confidence = confConstrain(est->confidence - 0.05f);
+            }
+        }
+    } else if (dtOk && dtS2 > 0.05f && est->acceptedCount > 0) {
+        // Implied velocity requires a genuine previous fix: differentiating
+        // the FIRST accepted position against the zero initial would inject
+        // an enormous bogus velocity when the target is far from the origin.
+        velRaw[0] = (posEnu[0] - prevEnu[0]) / dtS2;
+        velRaw[1] = (posEnu[1] - prevEnu[1]) / dtS2;
+        velRaw[2] = (posEnu[2] - prevEnu[2]) / dtS2;
+    }
+    {
+        const float alphaV = dtS2 > 0.0f ? 1.0f - expf(-dtS2 / FOLLOW_VEL_TAU_S) : 1.0f;
+        est->velocityEnuMps.x += alphaV * (velRaw[0] - est->velocityEnuMps.x);
+        est->velocityEnuMps.y += alphaV * (velRaw[1] - est->velocityEnuMps.y);
+        est->velocityEnuMps.z += alphaV * (velRaw[2] - est->velocityEnuMps.z);
+    }
+
+    // Heading: provider heading wins; else derive from velocity when moving.
+    // GPS course-over-ground is meaningless near standstill (see
+    // heading-magnetometer.md); below the threshold keep the previous value.
+    if (obs->headingAvailable) {
+        float h = (float)obs->headingDeciDeg * 0.1f;
+        h = fmodf(h, 360.0f);
+        if (h < 0.0f) h += 360.0f;
+        est->headingDeg = h;
+        est->headingValid = true;
+        est->headingFromVelocity = false;
+    } else {
+        const float speed = sqrtf(sqf(est->velocityEnuMps.x) + sqf(est->velocityEnuMps.y));
+        if (speed > 1.0f) {   // m/s; below this CoG is noise
+            float h = fmodf(RADIANS_TO_DEGREES(atan2f(est->velocityEnuMps.x, est->velocityEnuMps.y)), 360.0f);
+            if (h < 0.0f) h += 360.0f;
+            est->headingDeg = h;
+            est->headingValid = true;
+            est->headingFromVelocity = true;
+        }
+        // else: hold last heading (validity unchanged)
+    }
+
+    // Uncertainty model: provider hint, floored by reject pressure; decays
+    // back toward the hint as observations keep agreeing.
+    float targetUnc = obs->hAccM > 0.0f ? obs->hAccM : 5.0f;   // default consumer-GNSS guess
+    targetUnc = fmaxf(targetUnc, est->consecutiveRejects * 2.0f);
+    est->posUncertaintyM += 0.2f * (targetUnc - est->posUncertaintyM);
+
+    est->lastAcceptedUs = nowUs;
+    est->seq++;
+    est->acceptedCount++;
+    est->confidence = confConstrain(est->confidence + FOLLOW_CONF_ACCEPT);
+
+    // Availability transitions
+    switch (est->availability) {
+    case FOLLOW_TARGET_NONE:
+    case FOLLOW_TARGET_LOST:
+        est->availability = FOLLOW_TARGET_ACQUIRING;
+        break;
+    case FOLLOW_TARGET_ACQUIRING:
+        if (est->acquireRun >= cfg->acquireCount && est->confidence >= FOLLOW_ACQUIRE_CONF) {
+            est->availability = FOLLOW_TARGET_VALID;
+        }
+        break;
+    case FOLLOW_TARGET_STALE:
+        // Fresh data re-acquires; VALID requires a fresh confirm run.
+        est->availability = FOLLOW_TARGET_ACQUIRING;
+        break;
+    case FOLLOW_TARGET_DEGRADED:
+        if (est->confidence >= FOLLOW_ACQUIRE_CONF) {
+            est->availability = FOLLOW_TARGET_VALID;
+        }
+        break;
+    case FOLLOW_TARGET_VALID:
+    default:
+        break;
+    }
+
+    return true;
+}
+
+bool followTargetIsNavigable(const followEstimate_t *est, timeUs_t nowUs, timeUs_t softTimeoutUs)
+{
+    if (est->availability != FOLLOW_TARGET_VALID && est->availability != FOLLOW_TARGET_DEGRADED) {
+        return false;
+    }
+    if (!est->positionValid) {
+        return false;
+    }
+    if (!timeAfter(nowUs, est->lastAcceptedUs)) {
+        return true;    // same-timestamp acceptance
+    }
+    return (nowUs - est->lastAcceptedUs) <= softTimeoutUs;
+}
+
+timeUs_t followTargetAgeUs(const followEstimate_t *est, timeUs_t nowUs)
+{
+    if (est->seq == 0 || timeAfter(est->lastAcceptedUs, nowUs)) {
+        return UINT32_MAX;
+    }
+    return nowUs - est->lastAcceptedUs;
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+void followEnuFromLlh(const gpsLocation_t *origin, const gpsLocation_t *llh, float enuM[3])
 {
     // Linearised model matching upstream GPS_distance2d (gps.c): equirectangular
-    // with cos(lat) longitude scaling — but with the longitude delta wrapped in
+    // with cos(lat) longitude scaling — with the longitude delta wrapped in
     // 64-bit first, which makes it correct across the 180-degree meridian
     // (upstream's int32 delta overflows for deltas beyond ~193 degrees).
     int64_t deltaLon = (int64_t)llh->lon - (int64_t)origin->lon;
@@ -54,130 +440,16 @@ void followTargetEnuFromLlh(const gpsLocation_t *origin, const gpsLocation_t *ll
     while (deltaLon <= -deg360 / 2) {
         deltaLon += deg360;
     }
-    // EARTH_ANGLE_TO_CM converts deg*1e-7 steps to cm at unit latitude scale.
     const float cosLat = cos_approx(DEGREES_TO_RADIANS((float)origin->lat / GPS_DEGREES_DIVIDER));
-    enuM[0] = (float)deltaLon * cosLat * EARTH_ANGLE_TO_CM * 0.01f;        // East, m
-    enuM[1] = (float)(llh->lat - origin->lat) * EARTH_ANGLE_TO_CM * 0.01f;  // North, m
-    enuM[2] = (float)(llh->altCm - origin->altCm) * 0.01f;                  // Up, m
+    enuM[0] = (float)deltaLon * cosLat * EARTH_ANGLE_TO_CM * 0.01f;
+    enuM[1] = (float)(llh->lat - origin->lat) * EARTH_ANGLE_TO_CM * 0.01f;
+    enuM[2] = (float)(llh->altCm - origin->altCm) * 0.01f;
 }
 
-bool followTargetUpdate(followTargetState_t *t, const followTargetInput_t *in,
-                        const gpsLocation_t *origin, timeUs_t nowUs, float jumpLimitM)
-{
-    if (!in->valid) {
-        // Explicit invalidation: state goes bad immediately so
-        // followTargetIsFresh() fails from this instant.
-        t->valid = false;
-        t->dropCount++;
-        return false;
-    }
-    if (!origin) {
-        t->dropCount++;
-        return false;   // no arm-point origin yet — cannot build ENU
-    }
-
-    // Range gates on raw geodetic fields (catches garbage before math).
-    if (llabs(in->llh.lat) > 90L * GPS_DEGREES_DIVIDER ||
-        llabs(in->llh.lon) > 180L * GPS_DEGREES_DIVIDER) {
-        t->dropCount++;
-        return false;
-    }
-
-    float enu[3];
-    followTargetEnuFromLlh(origin, &in->llh, enu);
-    if (!isfinite(enu[0]) || !isfinite(enu[1]) || !isfinite(enu[2])) {
-        t->dropCount++;
-        return false;
-    }
-    if (fabsf(enu[2]) > FOLLOW_ALT_LIMIT_M) {
-        t->dropCount++;
-        return false;
-    }
-
-    if (in->velValid) {
-        if (!isfinite(in->velocityNEU[0]) || !isfinite(in->velocityNEU[1]) || !isfinite(in->velocityNEU[2])) {
-            t->dropCount++;
-            return false;
-        }
-    }
-
-    // Jump/teleport rejection against the previously accepted fix.
-    // Distance is computed in the local ENU plane (valid for the short
-    // intervals between packets at any sane target speed).
-    if (t->valid && jumpLimitM > 0.0f) {
-        const float dx = enu[0] - t->positionEnuM[0];
-        const float dy = enu[1] - t->positionEnuM[1];
-        const float horizJump = sqrtf(dx * dx + dy * dy);
-        if (horizJump > jumpLimitM) {
-            t->dropCount++;
-            return false;
-        }
-    }
-
-    // Velocity: prefer source-provided; otherwise differentiate positions
-    // when we have a previous fix with an earlier timestamp.
-    bool velocityEstimated = false;
-    float vel[3] = { 0.0f, 0.0f, 0.0f };
-    if (in->velValid) {
-        vel[0] = in->velocityNEU[0];
-        vel[1] = in->velocityNEU[1];
-        vel[2] = in->velocityNEU[2];
-    } else if (t->valid && followTimeAfter(nowUs, t->lastUpdateUs)) {
-        const float dtS = (nowUs - t->lastUpdateUs) * 1e-6f;
-        if (dtS > 0.0f) {
-            vel[0] = (enu[0] - t->positionEnuM[0]) / dtS;
-            vel[1] = (enu[1] - t->positionEnuM[1]) / dtS;
-            vel[2] = (enu[2] - t->positionEnuM[2]) / dtS;
-            velocityEstimated = true;
-        }
-    }
-
-    t->llh = in->llh;
-    t->positionEnuM[0] = enu[0];
-    t->positionEnuM[1] = enu[1];
-    t->positionEnuM[2] = enu[2];
-    t->velocityNEU[0] = vel[0];
-    t->velocityNEU[1] = vel[1];
-    t->velocityNEU[2] = vel[2];
-    t->velocityEstimated = velocityEstimated;
-    if (in->headingValid) {
-        float heading = (float)in->headingDeciDeg * 0.1f;
-        heading = fmodf(heading, 360.0f);
-        if (heading < 0.0f) {
-            heading += 360.0f;
-        }
-        t->headingDeg = heading;
-        t->headingValid = true;
-    }
-    t->lastUpdateUs = nowUs;
-    t->valid = true;
-    t->seq++;
-    return true;
-}
-
-bool followTargetIsFresh(const followTargetState_t *t, timeUs_t nowUs, timeUs_t timeoutUs)
-{
-    if (!t->valid || t->seq == 0) {
-        return false;
-    }
-    // Guard against a bogus timestamp ordering; treat as stale.
-    if (followTimeAfter(t->lastUpdateUs, nowUs)) {
-        return false;
-    }
-    const timeUs_t ageUs = nowUs - t->lastUpdateUs;
-    return ageUs <= timeoutUs;
-}
-
-timeUs_t followTargetAgeUs(const followTargetState_t *t, timeUs_t nowUs)
-{
-    if (t->seq == 0 || followTimeAfter(t->lastUpdateUs, nowUs)) {
-        return UINT32_MAX;
-    }
-    return nowUs - t->lastUpdateUs;
-}
-
-void followPredictPosition(const float positionEnuM[3], const float velocityNEU[3],
-                           const followPredictionConfig_t *pred, float outEnuM[3])
+void followPredictPosition(const float positionEnuM[3], const float velocityEnuMps[3],
+                           const followPredictionConfig_t *pred,
+                           timeUs_t obsAgeUs,
+                           float outEnuM[3])
 {
     outEnuM[0] = positionEnuM[0];
     outEnuM[1] = positionEnuM[1];
@@ -187,11 +459,17 @@ void followPredictPosition(const float positionEnuM[3], const float velocityNEU[
         return;
     }
 
-    float leadX = velocityNEU[0] * pred->horizonS;
-    float leadY = velocityNEU[1] * pred->horizonS;
+    // Level 4: effective horizon grows with observation age (latency comp)
+    float horizon = pred->horizonS;
+    if (pred->maxHorizonAgeScale > 0.0f) {
+        horizon += obsAgeUs * 1e-6f * pred->maxHorizonAgeScale;
+    }
+
+    float leadX = velocityEnuMps[0] * horizon;
+    float leadY = velocityEnuMps[1] * horizon;
 
     if (pred->maxLeadM > 0.0f) {
-        const float lead = sqrtf(leadX * leadX + leadY * leadY);
+        const float lead = sqrtf(sqf(leadX) + sqf(leadY));
         if (lead > pred->maxLeadM && lead > 0.0f) {
             const float scale = pred->maxLeadM / lead;
             leadX *= scale;
@@ -201,28 +479,17 @@ void followPredictPosition(const float positionEnuM[3], const float velocityNEU[
 
     outEnuM[0] += leadX;
     outEnuM[1] += leadY;
-    outEnuM[2] += velocityNEU[2] * pred->horizonS;
+    outEnuM[2] += velocityEnuMps[2] * horizon;
 }
 
 void followComputeDesiredPosition(const float targetEnuM[3], float headingDeg,
-                                  const followOffsetConfig_t *offset, float outEnuM[3])
+                                  const followOffsetConfig_t *offset,
+                                  float outEnuM[3])
 {
     // Compass convention: heading 0 = North (+y ENU), 90 = East (+x ENU),
-    // CW-positive. Unit forward vector in ENU: (sin h, cos h).
-    //
-    // Relative offset angle convention (pilot/shot vocabulary, PX4-style):
-    //   0   = drone directly BEHIND the target's tail (at target - forward*d)
-    //   90  = drone to the target's LEFT  (target's left = (-cos h, +sin h)*d)
-    //   180 = drone ahead of the target
-    //   270 (-90) = drone to the target's RIGHT
-    //
-    // A relative angle a places the drone's *station* direction, measured
-    // clockwise from "straight behind" as seen from above:
-    //   behind vector b = -(sin h, cos h)
-    //   rotate b by a clockwise in world = CW rotation of a heading-frame
-    //   vector:  (b' = R_cw(a) b) with R_cw(a) = [[ cos a, sin a],
-    //                                              [-sin a, cos a]]
-    // Derivation + worked examples in docs/follow-me/geometry.md.
+    // CW-positive. Relative offset angle: 0 = drone behind target,
+    // +90 = drone to target's LEFT, 180 = ahead, -90/270 = right.
+    // Derivation + worked examples: docs/follow-me/geometry.md.
     const float h = DEGREES_TO_RADIANS(headingDeg);
     const float a = DEGREES_TO_RADIANS(offset->angleDeg);
 
@@ -245,7 +512,6 @@ void followComputeDesiredPosition(const float targetEnuM[3], float headingDeg,
 
 float followBearingDegFromEnu(float dxEast, float dyNorth)
 {
-    // atan2(east, north) -> compass bearing.
     float deg = RADIANS_TO_DEGREES(atan2f(dxEast, dyNorth));
     if (deg < 0.0f) {
         deg += 360.0f;

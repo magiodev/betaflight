@@ -19,35 +19,34 @@
  */
 
 /*
- * EXPERIMENTAL GPS Follow-Me runtime. See docs/follow-me/architecture-decision.md
+ * EXPERIMENTAL FOLLOW_ME runtime. See docs/follow-me/architecture-decision.md
  *
- * Position within the stack: a CLIENT of the existing navigation pipeline,
+ * FOLLOW_ME is a CLIENT of the existing Betaflight navigation pipeline,
  * exactly like flight_plan_nav (AUTOPILOT mode). No PID-loop changes: the
- * computed ENU setpoint is handed to positionNav, which the existing
- * positionControl() (TASK_POSHOLD, via POS_HOLD_MODE) turns into
- * autopilotAngle[] / yaw-rate / altitude targets consumed by pid.c — the
- * same path GPS Rescue and AUTOPILOT fly.
+ * estimated follow position becomes an ENU setpoint handed to positionNav,
+ * which the existing positionControl() (TASK_POSHOLD, via POS_HOLD_MODE)
+ * turns into autopilotAngle[] / yaw / altitude targets consumed by pid.c.
  *
- * FOLLOW_ME_MODE owns its own flight-mode bit; core.c additionally enables
- * POS_HOLD_MODE + ALT_HOLD_MODE while it is ACTIVE (mirroring the
- * AUTOPILOT_MODE wiring at the same place), so pilot stick-override (poshold
- * deadband blending) and nav-coupled altitude hold are inherited, not
- * reimplemented.
+ * Provider-agnostic data path (follow_me.h documents the layers):
  *
- * Safety state machine:
+ *   provider obs -> followEstimateUpdate (validate, smooth, confidence,
+ *                    availability FSM) -> [ACTIVE?] prediction -> offset
+ *                 -> positionNav -> Betaflight control -> drone
  *
- *   IDLE ----------(mode switch on, armed)-----> PENDING
- *   PENDING -------(gps ok + origin + fresh)--> ACTIVE
- *   ACTIVE --------(target stale/invalid)-----> TARGET_LOST   (mode off, pilot controls)
- *   ACTIVE --------(GPS/estimator invalid)----> GPS_INVALID   (mode off)
- *   TARGET_LOST ---(fresh target + switch on)-> ACTIVE (auto-recover)
- *   GPS_INVALID ---(GPS ok)-------------------> PENDING
- *   ANY -----------(switch off / failsafe)---> IDLE (nav target cleared)
+ * Navigation-level safety state machine (target availability FSM lives in
+ * the estimator; this maps it + drone-side health onto mode behaviour):
  *
- * On exit the nav target is cleared; the craft reverts to whatever the
- * pilot's remaining modes do (angle mode, or poshold if separately
- * switched). Follow-Me never attempts autonomous recovery manoeuvres —
- * predictable return of control is the failsafe behaviour, by design.
+ *   IDLE --------(switch on, armed)------------> PENDING
+ *   PENDING -----(drone ok + target navigable)-> ACTIVE
+ *   ACTIVE ------(target not navigable)-------> TARGET_LOST   (mode off, pilot)
+ *   ACTIVE ------(drone GPS/estimator bad)----> GPS_INVALID   (mode off)
+ *   TARGET_LOST -(target navigable again)-----> ACTIVE        (switch still on)
+ *   GPS_INVALID -(drone ok)-------------------> PENDING
+ *   ANY ---------(switch off / rescue / failsafe)-----------> IDLE / GPS_INVALID
+ *
+ * "Hover" = FOLLOW_ME_MODE off: the craft falls back to the pilot's
+ * remaining modes (angle, or poshold if separately switched). Confidence
+ * loss reduces autonomy — never increases it. No autonomous search/recovery.
  */
 
 #include <math.h>
@@ -98,9 +97,24 @@ typedef struct followMeRuntimeState_s {
 } followMeRuntimeState_t;
 
 static followMeRuntimeState_t followState;
-static followTargetState_t followTarget;
+static followEstimate_t followEstimate;
 
-static bool followGpsAndEstimatorOk(void)
+static void validationConfig(followValidationConfig_t *cfg)
+{
+    const followMeConfig_t *c = followMeConfig();
+    cfg->maxJumpM = (float)c->jumpLimitM;
+    cfg->maxImpliedVelMps = c->maxImpliedSpeedCms * 0.01f;
+    cfg->maxImpliedAccMps2 = c->maxImpliedAccCms2 * 0.01f;
+    cfg->velConsistencyMps = c->velConsistencyCms * 0.01f;
+    cfg->maxAltDeltaM = 200.0f;
+    cfg->maxRelRangeM = (float)c->maxRelRangeM;
+    cfg->acquireCount = 3;
+    cfg->degradeRejects = 3;
+    cfg->softTimeoutMs = c->targetTimeoutMs;
+    cfg->hardTimeoutMs = c->hardTimeoutMs;
+}
+
+static bool droneNavHealthy(void)
 {
     // Same shape as the AUTOPILOT activation gate in core.c, plus the
     // estimator requirements Follow-Me works against.
@@ -114,6 +128,16 @@ static bool followGpsAndEstimatorOk(void)
     return est->isValidXY;
 }
 
+static bool targetNavigable(timeUs_t nowUs)
+{
+    const followMeConfig_t *c = followMeConfig();
+    if (followEstimate.confidence * 100.0f < (float)c->minConfidencePct) {
+        return false;
+    }
+    const timeUs_t softUs = (timeUs_t)c->targetTimeoutMs * 1000U;
+    return followTargetIsNavigable(&followEstimate, nowUs, softUs);
+}
+
 static void followClearNavTarget(void)
 {
     if (followState.navTargetActive) {
@@ -125,19 +149,29 @@ static void followClearNavTarget(void)
 void followMeInit(void)
 {
     memset(&followState, 0, sizeof(followState));
-    followTargetInit(&followTarget);
+    followEstimateInit(&followEstimate);
     followState.state = FOLLOW_STATE_IDLE;
 }
 
-void followMeSetTarget(const followTargetInput_t *in, timeUs_t nowUs)
+void followMeSetObservation(const followObservation_t *obs, timeUs_t nowUs)
 {
-    const gpsLocation_t *origin = NULL;
     static gpsLocation_t originCopy;
-    if (positionEstimatorGetGpsOrigin(&originCopy)) {
-        origin = &originCopy;
+    const gpsLocation_t *origin = positionEstimatorGetGpsOrigin(&originCopy) ? &originCopy : NULL;
+
+    vector3_t droneEnu;
+    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+    vector3_t *drone = NULL;
+    if (est->isValidXY) {
+        // estimator cm ENU -> metres
+        droneEnu.x = est->position.v[ENU_E] * 0.01f;
+        droneEnu.y = est->position.v[ENU_N] * 0.01f;
+        droneEnu.z = est->position.v[ENU_U] * 0.01f;
+        drone = &droneEnu;
     }
-    (void)followTargetUpdate(&followTarget, in, origin, nowUs,
-                             (float)followMeConfig()->jumpLimitM);
+
+    followValidationConfig_t vcfg;
+    validationConfig(&vcfg);
+    (void)followEstimateUpdate(&followEstimate, obs, origin, drone, nowUs, &vcfg);
 }
 
 followState_e followMeGetState(void)
@@ -150,7 +184,7 @@ void followMeRun(timeUs_t currentTimeUs)
     const followMeConfig_t *cfg = followMeConfig();
     const bool wantActive = ARMING_FLAG(ARMED) && IS_RC_MODE_ACTIVE(BOXFOLLOWME);
 
-    // Switch off (or mode-blocked): drop out cleanly, remember the intent went away.
+    // Switch off: drop out cleanly.
     if (!wantActive) {
         if (followState.modeWasActive) {
             followClearNavTarget();
@@ -162,7 +196,7 @@ void followMeRun(timeUs_t currentTimeUs)
     followState.modeWasActive = true;
 
     // GPS Rescue and active failsafe always outrank Follow-Me (core.c
-    // priority structure); stand down to a safe hover.
+    // priority structure); stand down.
     if (FLIGHT_MODE(GPS_RESCUE_MODE) || failsafeIsActive()) {
         if (followState.state != FOLLOW_STATE_GPS_INVALID) {
             followClearNavTarget();
@@ -171,9 +205,16 @@ void followMeRun(timeUs_t currentTimeUs)
         return;
     }
 
-    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
-    const timeUs_t timeoutUs = (timeUs_t)cfg->targetTimeoutMs * 1000U;
-    const bool targetFresh = followTargetIsFresh(&followTarget, currentTimeUs, timeoutUs);
+    // Drive the estimator timeout/confidence machinery every cycle.
+    {
+        followValidationConfig_t vcfg;
+        validationConfig(&vcfg);
+        static const followObservation_t noObs;   // all-zero = "saw nothing this cycle"
+        followEstimateUpdate(&followEstimate, &noObs, NULL, NULL, currentTimeUs, &vcfg);
+    }
+
+    const bool droneOk = droneNavHealthy();
+    const bool navigable = targetNavigable(currentTimeUs);
 
     switch (followState.state) {
     case FOLLOW_STATE_IDLE:
@@ -181,27 +222,28 @@ void followMeRun(timeUs_t currentTimeUs)
         break;
 
     case FOLLOW_STATE_PENDING:
-        if (!followGpsAndEstimatorOk() || !targetFresh) {
-            break;   // cannot engage yet; pilot sees the mode not engaging
+        if (!droneOk || !navigable) {
+            break;   // cannot engage yet; the mode bit simply never turns on
         }
         followState.state = FOLLOW_STATE_ACTIVE;
         break;
 
     case FOLLOW_STATE_ACTIVE:
-        if (!followGpsAndEstimatorOk()) {
+        if (!droneOk) {
             followClearNavTarget();
             followState.state = FOLLOW_STATE_GPS_INVALID;
             break;
         }
-        if (!targetFresh) {
+        if (!navigable) {
             followClearNavTarget();
             followState.state = FOLLOW_STATE_TARGET_LOST;
             break;
         }
-        // Distance guardrail: refuse to chase across a field.
-        if (cfg->maxDistanceM > 0) {
-            const float dx = followTarget.positionEnuM[0] - est->position.v[ENU_E] * 0.01f;
-            const float dy = followTarget.positionEnuM[1] - est->position.v[ENU_N] * 0.01f;
+        // Separation guardrail: refuse to chase across a field.
+        if (cfg->maxDistanceM > 0 && followEstimate.positionValid) {
+            const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+            const float dx = followEstimate.positionEnuM.x - est->position.v[ENU_E] * 0.01f;
+            const float dy = followEstimate.positionEnuM.y - est->position.v[ENU_N] * 0.01f;
             const float sepM = sqrtf(sq(dx) + sq(dy));
             if (sepM > (float)cfg->maxDistanceM) {
                 followClearNavTarget();
@@ -212,19 +254,15 @@ void followMeRun(timeUs_t currentTimeUs)
         break;
 
     case FOLLOW_STATE_TARGET_LOST:
-        // Not navigating (mode bit off in core.c); auto-recover when a fresh
-        // target returns while the switch is still on and GPS healthy.
-        if (!followGpsAndEstimatorOk()) {
-            followState.state = FOLLOW_STATE_GPS_INVALID;
-            break;
-        }
-        if (targetFresh) {
+        // Not navigating (mode off). Auto-recover when the estimate is
+        // navigable again while the switch stays on.
+        if (droneOk && navigable) {
             followState.state = FOLLOW_STATE_ACTIVE;
         }
         break;
 
     case FOLLOW_STATE_GPS_INVALID:
-        if (followGpsAndEstimatorOk()) {
+        if (droneOk) {
             followState.state = FOLLOW_STATE_PENDING;
         }
         break;
@@ -236,32 +274,42 @@ void followMeRun(timeUs_t currentTimeUs)
 
     // ----- ACTIVE: compute the follow setpoint and drive navigation --------
 
-    // Heading source: the target's own heading when available, else (config)
-    // the drone yaw so the offset sits behind the direction of travel.
+    // Sensor-safety floor: never command a station closer than the minimum
+    // follow distance (independent consumer-GNSS relative bias, see
+    // error-budget.md).
+    const float distanceM = fmaxf(cfg->distanceDm * 0.1f, cfg->minDistanceDm * 0.1f);
+
+    // Heading source: estimate heading (provider or velocity-derived when
+    // moving), else (config) drone yaw; else north-referenced.
     float headingDeg = 0.0f;
-    if (followTarget.headingValid) {
-        headingDeg = followTarget.headingDeg;
+    if (followEstimate.headingValid) {
+        headingDeg = followEstimate.headingDeg;
     } else if (cfg->headinglessUseYaw) {
         headingDeg = attitude.values.yaw * 0.1f;
     }
 
-    // Velocity prediction (Level 1 passthrough when horizon == 0)
+    // Prediction (Level 1 passthrough when horizon == 0; Level 4 scales the
+    // lookahead with observation age for latency compensation).
     const followPredictionConfig_t pred = {
         .horizonS = cfg->predHorizonDd * 0.1f,
         .maxLeadM = cfg->predMaxLeadDm * 0.1f,
+        .maxHorizonAgeScale = cfg->predAgeScalePct * 0.01f,
     };
+    const timeUs_t obsAgeUs = followTargetAgeUs(&followEstimate, currentTimeUs);
     float predictedEnuM[3];
-    followPredictPosition(followTarget.positionEnuM, followTarget.velocityNEU, &pred, predictedEnuM);
+    followPredictPosition(&followEstimate.positionEnuM.v[0],
+                          &followEstimate.velocityEnuMps.v[0],
+                          &pred, obsAgeUs, predictedEnuM);
 
     const followOffsetConfig_t offset = {
-        .distanceM = cfg->distanceDm * 0.1f,
+        .distanceM = distanceM,
         .angleDeg = cfg->angleDd * 0.1f,
         .altitudeOffsetM = cfg->altitudeOffsetDm * 0.1f,
     };
     followComputeDesiredPosition(predictedEnuM, headingDeg, &offset, followState.desiredEnuM);
 
     // Hand to the shared navigation primitive. Altitude is coupled through
-    // ALT_HOLD_MODE's nav-target consumption (alt_hold_multirotor.c) exactly
+    // ALT_HOLD_MODE's nav-target consumption (alt_hold_multirotor.c), exactly
     // like AUTOPILOT missions — no direct altitudeControl call here.
     vector3_t desired;
     desired.v[ENU_E] = followState.desiredEnuM[0];
@@ -275,14 +323,15 @@ void followMeRun(timeUs_t currentTimeUs)
         positionNavSetAutoClearOnReach(false);
         followState.navTargetActive = true;
     } else {
-        // Moving-target re-aim: preserves the velocity ramp (this is the
-        // primitive built for continuously moving carrots).
+        // Moving-target re-aim: preserves the velocity ramp (the primitive
+        // built for continuously moving carrots).
         positionNavMoveTargetEf(&desired);
     }
 
     // Diagnostics
-    const float ddx = followTarget.positionEnuM[0] - est->position.v[ENU_E] * 0.01f;
-    const float ddy = followTarget.positionEnuM[1] - est->position.v[ENU_N] * 0.01f;
+    const positionEstimate3d_t *est = positionEstimatorGetEstimate();
+    const float ddx = followEstimate.positionEnuM.x - est->position.v[ENU_E] * 0.01f;
+    const float ddy = followEstimate.positionEnuM.y - est->position.v[ENU_N] * 0.01f;
     followState.distanceToTargetM = sqrtf(sq(ddx) + sq(ddy));
     const float ex = desired.v[ENU_E] - est->position.v[ENU_E] * 0.01f;
     const float ey = desired.v[ENU_N] - est->position.v[ENU_N] * 0.01f;
@@ -293,21 +342,28 @@ void followMeRun(timeUs_t currentTimeUs)
     DEBUG_SET(DEBUG_FOLLOW_ME, 1, lrintf(followState.distanceErrorM * 10.0f));
     DEBUG_SET(DEBUG_FOLLOW_ME, 2, (int16_t)followState.state);
     DEBUG_SET(DEBUG_FOLLOW_ME, 3, lrintf(headingDeg * 10.0f));
-    DEBUG_SET(DEBUG_FOLLOW_ME, 4, lrintf(followTargetAgeUs(&followTarget, currentTimeUs) / 1000));  // ms
-    DEBUG_SET(DEBUG_FOLLOW_ME, 5, lrintf(followTarget.velocityNEU[1]));
-    DEBUG_SET(DEBUG_FOLLOW_ME, 6, lrintf(followTarget.velocityNEU[0]));
-    DEBUG_SET(DEBUG_FOLLOW_ME, 7, (int16_t)(followTarget.seq & 0x7FFF));
+    DEBUG_SET(DEBUG_FOLLOW_ME, 4, (int16_t)(obsAgeUs == UINT32_MAX ? -1 : (int32_t)(obsAgeUs / 1000)));  // ms
+    DEBUG_SET(DEBUG_FOLLOW_ME, 5, lrintf(followEstimate.velocityEnuMps.y * 10.0f));
+    DEBUG_SET(DEBUG_FOLLOW_ME, 6, lrintf(followEstimate.velocityEnuMps.x * 10.0f));
+    DEBUG_SET(DEBUG_FOLLOW_ME, 7, (int16_t)(followEstimate.confidence * 100.0f));
 }
 
 const followMeDiagnostics_t *followMeGetDiagnostics(void)
 {
     static followMeDiagnostics_t diag;
+    const timeUs_t age = followTargetAgeUs(&followEstimate, micros());
     diag.state = followState.state;
+    diag.availability = followEstimate.availability;
     diag.distanceToTargetM = followState.distanceToTargetM;
     diag.distanceErrorM = followState.distanceErrorM;
-    diag.targetAgeMs = followTargetAgeUs(&followTarget, micros()) / 1000;
-    diag.targetSeq = followTarget.seq;
-    diag.dropCount = followTarget.dropCount;
+    diag.confidence = followEstimate.confidence * 100.0f;
+    diag.targetAgeMs = (age == UINT32_MAX) ? 0 : age / 1000;
+    diag.targetSeq = followEstimate.seq;
+    diag.dropCount = followEstimate.rejects.invalid + followEstimate.rejects.range +
+                     followEstimate.rejects.jump + followEstimate.rejects.velocity +
+                     followEstimate.rejects.accel + followEstimate.rejects.timestamp +
+                     followEstimate.rejects.altDelta + followEstimate.rejects.relRange;
+    diag.posUncertaintyDm = (uint8_t)constrain(followEstimate.posUncertaintyM * 10.0f, 0, 255);
     return &diag;
 }
 
