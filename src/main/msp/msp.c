@@ -3957,8 +3957,8 @@ RAM_CODE static mspResult_e mspProcessInCommand(mspDescriptor_t srcDesc, int16_t
             followObservation_t obs;
             memset(&obs, 0, sizeof(obs));
             const bool valid = sbufReadU8(src) != 0;
+            obs.source = FOLLOW_SOURCE_GNSS_ABSOLUTE;
             obs.explicitInvalid = !valid;
-            obs.source = valid ? FOLLOW_SOURCE_GNSS_ABSOLUTE : FOLLOW_SOURCE_NONE;
             obs.llh.lat = (int32_t)sbufReadU32(src);
             obs.llh.lon = (int32_t)sbufReadU32(src);
             obs.llh.altCm = (int16_t)sbufReadU16(src);

@@ -131,8 +131,10 @@ bool followEstimateUpdate(followEstimate_t *est,
     // ---- explicit invalidation -------------------------------------------
     // The provider positively states it has no target — trusted signal, not
     // a glitch: drop straight to LOST with zero confidence. Re-acquisition
-    // from ACQUIRING is required before navigation resumes.
-    if (tickOnly) {
+    // from ACQUIRING is required before navigation resumes. Checked BEFORE
+    // the tickOnly early-return: source NONE must remain a pure tick, so a
+    // provider that invalidates with source NONE must not be swallowed.
+    if (tickOnly && !obs->explicitInvalid) {
         return false;
     }
     if (obs->explicitInvalid) {

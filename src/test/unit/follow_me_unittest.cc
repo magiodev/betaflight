@@ -423,6 +423,32 @@ TEST(FollowMeEstimator, ExplicitInvalidationDropsHard)
     inv.seq = est.lastObsSeq + 1;
     EXPECT_FALSE(followEstimateUpdate(&est, &inv, &origin, nullptr, t, &cfg));
     EXPECT_TRUE(est.confidence < 0.5f);
+    EXPECT_EQ(FOLLOW_TARGET_LOST, est.availability);
+}
+
+TEST(FollowMeEstimator, ExplicitInvalidationWithSourceNoneIsNotATick)
+{
+    // Regression: the MSP transport marks invalidation with source NONE on
+    // some providers; that must reach the explicitInvalidation branch, not
+    // be swallowed by the tickOnly early-return.
+    followEstimate_t est;
+    followEstimateInit(&est);
+    auto cfg = defaultCfg();
+    const gpsLocation_t origin = makeLlh(-27.5, 153.0, 3000);
+    const gpsLocation_t target = makeLlh(-27.499, 153.0, 3000);
+    timeUs_t t = 1000000;
+
+    feedStationary(est, target, origin, cfg, 5, t);
+    ASSERT_EQ(FOLLOW_TARGET_VALID, est.availability);
+
+    followObservation_t inv;
+    memset(&inv, 0, sizeof(inv));
+    inv.source = FOLLOW_SOURCE_NONE;      // would be a tick without the flag
+    inv.explicitInvalid = true;
+    inv.seq = est.lastObsSeq + 1;
+    EXPECT_FALSE(followEstimateUpdate(&est, &inv, &origin, nullptr, t, &cfg));
+    EXPECT_EQ(FOLLOW_TARGET_LOST, est.availability);
+    EXPECT_FLOAT_EQ(0.0f, est.confidence);
 }
 
 TEST(FollowMeEstimator, SmoothingAttenuatesNoiseStep)
