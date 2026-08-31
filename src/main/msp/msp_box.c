@@ -103,7 +103,8 @@ static const box_t boxes[CHECKBOX_ITEM_COUNT] = {
     { .boxId = BOXLAPTIMERRESET, .boxName = "LAP TIMER RESET", .permanentId = 54},
     { .boxId = BOXCHIRP, .boxName = "CHIRP", .permanentId = 55},
     { .boxId = BOXAUTOPILOT, .boxName = "AUTOPILOT", .permanentId = 56},
-    { .boxId = BOXWPCAPTURE, .boxName = "WP CAPTURE", .permanentId = 57}
+    { .boxId = BOXWPCAPTURE, .boxName = "WP CAPTURE", .permanentId = 57},
+    { .boxId = BOXFOLLOWME, .boxName = "FOLLOW ME", .permanentId = 58}
 };
 
 // mask of enabled IDs, calculated on startup based on enabled features. boxId_e is used as bit index
@@ -252,6 +253,11 @@ void initActiveBoxIds(void)
 #ifdef USE_GPS_RESCUE
         if (!featureIsEnabled(FEATURE_3D) && !isFixedWing()) {
             BME(BOXGPSRESCUE);
+        }
+#endif
+#ifdef USE_FOLLOW_ME
+        if (!featureIsEnabled(FEATURE_3D) && !isFixedWing()) {
+            BME(BOXFOLLOWME);
         }
 #endif
         BME(BOXBEEPGPSCOUNT);

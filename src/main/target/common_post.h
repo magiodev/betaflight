@@ -837,6 +837,11 @@ extern struct linker_symbol __fontdata_end;
 #if !defined(USE_GPS_RESCUE) && defined(USE_ACC)
 #define USE_GPS_RESCUE
 #endif
+#if defined(USE_GPS) && !defined(USE_WING) && defined(USE_ACC) && defined(USE_POSITION_HOLD)
+// EXPERIMENTAL: GPS moving-target Follow-Me (magiodev fork). Multirotor only;
+// requires GPS + the position-hold/autopilot navigation stack.
+#define USE_FOLLOW_ME
+#endif
 #endif // USE_GPS
 
 #if (!defined(USE_GPS_RESCUE) || !defined(USE_CMS_FAILSAFE_MENU))

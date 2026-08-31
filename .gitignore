@@ -66,3 +66,6 @@ eeprom.bin
 AGENTS.md
 CLAUDE.md
 /tasks
+
+# Python SITL harness artefacts
+__pycache__/

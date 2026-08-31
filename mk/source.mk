@@ -17,6 +17,7 @@ PG_SRC = \
             pg/dyn_notch.c \
             pg/flash.c \
             pg/flight_plan.c \
+            pg/follow_me.c \
             pg/gimbal.c \
             pg/gps.c \
             pg/gps_lap_timer.c \
@@ -172,6 +173,8 @@ COMMON_SRC = \
             flight/failsafe.c \
             flight/flight_plan_capture.c \
             flight/flight_plan_nav.c \
+            flight/follow_me.c \
+            flight/follow_me_runtime.c \
             flight/gps_rescue_multirotor.c \
             flight/gps_rescue_wing.c \
             flight/imu.c \

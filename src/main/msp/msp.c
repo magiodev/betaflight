@@ -84,6 +84,9 @@
 #include "fc/runtime_config.h"
 
 #include "flight/failsafe.h"
+#ifdef USE_FOLLOW_ME
+#include "flight/follow_me_runtime.h"
+#endif
 #include "flight/imu.h"
 #include "flight/mixer.h"
 #include "flight/pid.h"
@@ -2219,6 +2222,23 @@ case MSP_NAME:
 #endif
         break;
 
+#ifdef USE_FOLLOW_ME
+    case MSP2_FOLLOW_TARGET_STATE:
+        {
+            const followMeDiagnostics_t *d = followMeGetDiagnostics();
+            sbufWriteU8(dst, (uint8_t)d->state);
+            sbufWriteU8(dst, (uint8_t)d->availability);
+            sbufWriteU8(dst, (uint8_t)d->confidence);          // percent
+            sbufWriteU8(dst, d->posUncertaintyDm);             // modelled uncertainty, dm
+            sbufWriteU32(dst, d->targetSeq);
+            sbufWriteU32(dst, d->dropCount);
+            sbufWriteU32(dst, d->targetAgeMs);
+            sbufWriteU16(dst, (uint16_t)constrain(d->distanceToTargetM * 10.0f, 0, 65535));   // dm
+            sbufWriteU16(dst, (uint16_t)constrain(d->distanceErrorM * 10.0f, 0, 65535));      // dm
+        }
+        break;
+#endif
+
 #if defined(USE_VTX_COMMON)
     case MSP_VTX_CONFIG: {
         const vtxDevice_t *vtxDevice = vtxCommonDevice();
@@ -3917,6 +3937,41 @@ RAM_CODE static mspResult_e mspProcessInCommand(mspDescriptor_t srcDesc, int16_t
 #ifdef USE_VTX_MSP
             setMspVtxDeviceStatusReady(srcDesc);
 #endif
+        }
+        break;
+#endif
+
+#ifdef USE_FOLLOW_ME
+    case MSP2_SET_FOLLOW_TARGET:
+        // EXPERIMENTAL: moving-target observation injection.
+        // Payload (little-endian): u8 valid, i32 lat, i32 lon, i16 altCm,
+        // i16 velE cm/s, i16 velN cm/s, i16 velU cm/s, u8 velValid,
+        // u16 headingDeciDeg, u8 headingValid, u16 hAccDm, u32 seq
+        {
+            const unsigned expectedSize =
+                sizeof(uint8_t) + 2 * sizeof(int32_t) + 6 * sizeof(int16_t) +
+                2 * sizeof(uint8_t) + sizeof(uint32_t);
+            if (sbufBytesRemaining(src) < (int)expectedSize) {
+                return MSP_RESULT_ERROR;
+            }
+            followObservation_t obs;
+            memset(&obs, 0, sizeof(obs));
+            const bool valid = sbufReadU8(src) != 0;
+            obs.source = FOLLOW_SOURCE_GNSS_ABSOLUTE;
+            obs.explicitInvalid = !valid;
+            obs.llh.lat = (int32_t)sbufReadU32(src);
+            obs.llh.lon = (int32_t)sbufReadU32(src);
+            obs.llh.altCm = (int16_t)sbufReadU16(src);
+            obs.velocityEnuMps.x = (float)(int16_t)sbufReadU16(src) * 0.01f;  // E, cm/s -> m/s
+            obs.velocityEnuMps.y = (float)(int16_t)sbufReadU16(src) * 0.01f;  // N
+            obs.velocityEnuMps.z = (float)(int16_t)sbufReadU16(src) * 0.01f;  // U
+            obs.velocityAvailable = sbufReadU8(src) != 0;
+            obs.headingDeciDeg = (int16_t)sbufReadU16(src);
+            obs.headingAvailable = sbufReadU8(src) != 0;
+            obs.hAccM = (float)sbufReadU16(src) * 0.1f;   // dm -> m (0 = unknown)
+            obs.seq = sbufReadU32(src);
+            obs.absoluteAvailable = valid;
+            followMeSetObservation(&obs, micros());
         }
         break;
 #endif
