@@ -373,6 +373,17 @@ TEST(FollowMeEstimator, OutOfOrderAndDuplicateSeq)
     followObservation_t dup = absObs(target);
     dup.seq = est.lastObsSeq;
     EXPECT_FALSE(followEstimateUpdate(&est, &dup, &origin, nullptr, t, &cfg));
+
+    // Stale/duplicate drops are NOT evidence against the estimate: they must
+    // not bleed confidence or reset the acquisition run (a reordering
+    // provider must still be able to acquire, like one that drops packets).
+    const uint32_t runBefore = est.acquireRun;
+    const float confBefore = est.confidence;
+    const uint32_t consecBefore = est.consecutiveRejects;
+    followEstimateUpdate(&est, &dup, &origin, nullptr, t, &cfg);
+    EXPECT_EQ(runBefore, est.acquireRun);
+    EXPECT_EQ(confBefore, est.confidence);
+    EXPECT_EQ(consecBefore, est.consecutiveRejects);
 }
 
 TEST(FollowMeEstimator, RangeAndAltitudeGates)

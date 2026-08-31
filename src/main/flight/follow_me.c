@@ -168,12 +168,14 @@ bool followEstimateUpdate(followEstimate_t *est,
     }
 
     // ---- sequence ordering (out-of-order / duplicate protection) ---------
+    // A stale/duplicate packet is not evidence against the estimate — the
+    // newer observation it lost to is already ingested. Drop and count it
+    // (replay visibility) but do NOT touch confidence or the acquisition
+    // run: a provider that reorders must still be able to acquire and stay
+    // navigable, exactly like one that silently drops packets.
     if (obs->seq != 0) {
         if (est->lastObsSeq != 0 && (int32_t)(obs->seq - est->lastObsSeq) <= 0) {
             est->rejects.timestamp++;
-            est->consecutiveRejects++;
-            est->acquireRun = 0;
-            degrade(est, cfg, FOLLOW_CONF_REJECT);
             return false;
         }
     }
