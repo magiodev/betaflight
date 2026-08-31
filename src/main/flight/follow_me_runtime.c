@@ -318,7 +318,11 @@ void followMeRun(timeUs_t currentTimeUs)
 
     const float cruiseMps = constrainf(cfg->maxSpeedCms * 0.01f, 0.0f, FOLLOW_SPEED_CEILING_CMS * 0.01f);
 
-    if (!followState.navTargetActive) {
+    if (!followState.navTargetActive || !positionNavHasActiveTarget()) {
+        // (Re-)issue the command. positionControl()/posHold re-initialisation
+        // wipes the nav command (positionNavReset) exactly like the mission
+        // engagement race documented in flight_plan_nav.c — re-arm whenever
+        // the dispatched target has been lost, not just on first engage.
         positionNavSetTargetEf(&desired, cruiseMps, FOLLOW_NO_ARRIVAL_M, 0.0f, true, NULL, NULL);
         positionNavSetAutoClearOnReach(false);
         followState.navTargetActive = true;
