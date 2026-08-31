@@ -1,0 +1,237 @@
+{
+  "date": "2026-08-31",
+  "commit": "c3b58f8f0",
+  "binary": "obj/main/betaflight_SITL.elf",
+  "note": "Gauntlet Loop baseline. follow_straight entry = standalone rerun (suite boot flake: arming flags).",
+  "results": [
+    {
+      "scenario": "follow_straight",
+      "pass": true,
+      "metrics": {
+        "tracking": {
+          "n": 730,
+          "rms_m": 3.62,
+          "max_m": 4.97,
+          "mean_m": 3.57,
+          "final_m": 3.35
+        },
+        "max_speed_mps": 7.78,
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 99,
+          "uncertainty_dm": 49,
+          "seq": 343,
+          "drops": 0,
+          "age_ms": 93,
+          "dist_m": 7.800000000000001,
+          "err_m": 2.8000000000000003
+        }
+      }
+    },
+    {
+      "scenario": "follow_circle",
+      "pass": true,
+      "metrics": {
+        "tracking": {
+          "n": 972,
+          "rms_m": 2.59,
+          "max_m": 3.24,
+          "mean_m": 2.57,
+          "final_m": 2.6
+        },
+        "max_speed_mps": 3.7,
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 99,
+          "uncertainty_dm": 49,
+          "seq": 390,
+          "drops": 0,
+          "age_ms": 74,
+          "dist_m": 7.6000000000000005,
+          "err_m": 2.7
+        }
+      }
+    },
+    {
+      "scenario": "follow_stopstart",
+      "pass": true,
+      "metrics": {
+        "tracking": {
+          "n": 976,
+          "rms_m": 2.54,
+          "max_m": 4.44,
+          "mean_m": 2.16,
+          "final_m": 0.57
+        },
+        "max_speed_mps": 4.15,
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 99,
+          "uncertainty_dm": 49,
+          "seq": 388,
+          "drops": 0,
+          "age_ms": 30,
+          "dist_m": 4.9,
+          "err_m": 0.0
+        }
+      }
+    },
+    {
+      "scenario": "follow_packetloss",
+      "pass": true,
+      "metrics": {
+        "tracking": {
+          "n": 585,
+          "rms_m": 3.95,
+          "max_m": 4.99,
+          "mean_m": 3.92,
+          "final_m": 3.34
+        },
+        "max_speed_mps": 7.71,
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 99,
+          "uncertainty_dm": 49,
+          "seq": 263,
+          "drops": 0,
+          "age_ms": 86,
+          "dist_m": 7.9,
+          "err_m": 2.9000000000000004
+        },
+        "filtered": 43
+      }
+    },
+    {
+      "scenario": "follow_latency",
+      "pass": true,
+      "metrics": {
+        "tracking": {
+          "n": 585,
+          "rms_m": 3.85,
+          "max_m": 4.88,
+          "mean_m": 3.83,
+          "final_m": 3.38
+        },
+        "max_speed_mps": 7.59,
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 99,
+          "uncertainty_dm": 49,
+          "seq": 290,
+          "drops": 0,
+          "age_ms": 85,
+          "dist_m": 7.9,
+          "err_m": 2.9000000000000004
+        }
+      }
+    },
+    {
+      "scenario": "follow_out_of_order",
+      "pass": true,
+      "metrics": {
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 99,
+          "uncertainty_dm": 49,
+          "seq": 219,
+          "drops": 219,
+          "age_ms": 83,
+          "dist_m": 7.9,
+          "err_m": 2.9000000000000004
+        },
+        "sent": 438
+      }
+    },
+    {
+      "scenario": "follow_gps_glitch",
+      "pass": true,
+      "metrics": {
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 99,
+          "uncertainty_dm": 49,
+          "seq": 103,
+          "drops": 1,
+          "age_ms": 33,
+          "dist_m": 28.3,
+          "err_m": 23.3
+        },
+        "max_speed_mps": 7.84,
+        "post_tracking": {
+          "n": 485,
+          "rms_m": 9.03,
+          "max_m": 21.64,
+          "mean_m": 6.96,
+          "final_m": 4.18
+        }
+      }
+    },
+    {
+      "scenario": "follow_glitch_burst",
+      "pass": true,
+      "metrics": {
+        "fc": {
+          "state": 3,
+          "availability": 4,
+          "confidence": 0,
+          "uncertainty_dm": 49,
+          "seq": 86,
+          "drops": 19,
+          "age_ms": 2033,
+          "dist_m": 35.9,
+          "err_m": 30.900000000000002
+        },
+        "max_speed_mps": 7.88,
+        "post_tracking": {
+          "n": 489,
+          "rms_m": 5.42,
+          "max_m": 13.33,
+          "mean_m": 4.8,
+          "final_m": 4.13
+        }
+      }
+    },
+    {
+      "scenario": "follow_target_loss",
+      "pass": true,
+      "metrics": {
+        "recovery": true,
+        "fc": {
+          "state": 2,
+          "availability": 2,
+          "confidence": 78,
+          "uncertainty_dm": 49,
+          "seq": 157,
+          "drops": 2,
+          "age_ms": 92,
+          "dist_m": 7.300000000000001,
+          "err_m": 2.3000000000000003
+        }
+      }
+    },
+    {
+      "scenario": "follow_drone_gps_loss",
+      "pass": true,
+      "metrics": {
+        "fc": {
+          "state": 4,
+          "availability": 2,
+          "confidence": 100,
+          "uncertainty_dm": 49,
+          "seq": 198,
+          "drops": 0,
+          "age_ms": 10,
+          "dist_m": 6.4,
+          "err_m": 1.4000000000000001
+        }
+      }
+    }
+  ]
+}
